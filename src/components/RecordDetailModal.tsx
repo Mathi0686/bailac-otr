@@ -21,7 +21,8 @@ import {
   Loader2,
 } from 'lucide-react';
 import { OtrRecord } from '../types';
-import { recalculateRecordMetrics, formatCurrency, formatDateDisplay } from '../services/dataService';
+import { recalculateRecordMetrics, MANUAL_EDIT_ENABLED } from '../services/dataService';
+import { DateValueBadge } from './DateBadge';
 import {
   PRESET_CLIENTES,
   PRESET_MARCAS,
@@ -38,6 +39,7 @@ interface RecordDetailModalProps {
   record: OtrRecord | null;
   isOpen: boolean;
   isCreateMode?: boolean;
+  manualEditEnabled?: boolean;
   onClose: () => void;
   onSave: (record: OtrRecord, action: 'create' | 'update') => Promise<boolean>;
   onDelete?: (record: OtrRecord) => Promise<boolean>;
@@ -47,11 +49,13 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
   record,
   isOpen,
   isCreateMode = false,
+  manualEditEnabled = MANUAL_EDIT_ENABLED,
   onClose,
   onSave,
   onDelete,
 }) => {
-  const [isEditing, setIsEditing] = useState<boolean>(isCreateMode);
+  const effectiveCreateMode = manualEditEnabled ? isCreateMode : false;
+  const [isEditing, setIsEditing] = useState<boolean>(effectiveCreateMode);
   const [formData, setFormData] = useState<Partial<OtrRecord>>({});
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -60,7 +64,7 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
 
   // Sync state when record or mode changes
   useEffect(() => {
-    if (isCreateMode) {
+    if (effectiveCreateMode) {
       setIsEditing(true);
       const today = new Date();
       const todayStr = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}/${today.getFullYear()}`;
@@ -106,7 +110,7 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
     setIsSubmitting(false);
     setIsDeleting(false);
     setValidationError(null);
-  }, [record, isCreateMode, isOpen]);
+  }, [record, effectiveCreateMode, isOpen]);
 
   if (!isOpen) return null;
 
@@ -127,7 +131,7 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isBusy) return;
+    if (!manualEditEnabled || isBusy) return;
     if (!formData.cliente || !formData.cliente.trim()) {
       setValidationError('Por favor seleccione o ingrese el nombre del Cliente antes de guardar.');
       return;
@@ -137,9 +141,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
     try {
       const computed = recalculateRecordMetrics({
         ...formData,
-        id: isCreateMode ? undefined : record?.id,
+        id: effectiveCreateMode ? undefined : record?.id,
       });
-      const ok = await onSave(computed, isCreateMode ? 'create' : 'update');
+      const ok = await onSave(computed, effectiveCreateMode ? 'create' : 'update');
       if (ok) {
         setIsEditing(false);
         onClose();
@@ -150,7 +154,7 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
   };
 
   const handleDelete = async () => {
-    if (!record || !onDelete || isBusy) return;
+    if (!manualEditEnabled || !record || !onDelete || isBusy) return;
     setIsDeleting(true);
     try {
       const ok = await onDelete(record);
@@ -255,7 +259,7 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {!isCreateMode && !isEditing && (
+            {manualEditEnabled && !effectiveCreateMode && !isEditing && (
               <button
                 type="button"
                 onClick={() => setIsEditing(true)}
@@ -595,7 +599,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-slate-800 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-slate-900 focus:outline-none"
                   />
                 ) : (
-                  <p className="font-mono font-semibold text-slate-900 text-xs">{formatDateDisplay(formData.fit) || '—'}</p>
+                  <p className="font-mono font-semibold text-slate-900 text-xs">
+                    <DateValueBadge value={formData.fit} />
+                  </p>
                 )}
               </div>
 
@@ -702,7 +708,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-slate-900 focus:outline-none"
                   />
                 ) : (
-                  <p className="font-mono text-slate-800 text-xs">{formatDateDisplay(formData.fechaIngreso) || '—'}</p>
+                  <p className="font-mono text-slate-800 text-xs">
+                    <DateValueBadge value={formData.fechaIngreso} />
+                  </p>
                 )}
               </div>
 
@@ -738,7 +746,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-slate-900 focus:outline-none"
                   />
                 ) : (
-                  <p className="font-mono text-slate-800 text-xs">{formatDateDisplay(formData.fechaComprometida) || '—'}</p>
+                  <p className="font-mono text-slate-800 text-xs">
+                    <DateValueBadge value={formData.fechaComprometida} />
+                  </p>
                 )}
               </div>
 
@@ -767,7 +777,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-slate-900 focus:outline-none"
                   />
                 ) : (
-                  <p className="font-mono font-semibold text-slate-900 text-xs">{formatDateDisplay(formData.fechaTT) || 'En proceso'}</p>
+                  <p className="font-mono font-semibold text-slate-900 text-xs">
+                    <DateValueBadge value={formData.fechaTT} emptyText="En proceso" />
+                  </p>
                 )}
               </div>
 
@@ -814,7 +826,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-slate-900 focus:outline-none"
                   />
                 ) : (
-                  <p className="font-mono text-slate-800 text-xs">{formatDateDisplay(formData.fechaRetiro) || '—'}</p>
+                  <p className="font-mono text-slate-800 text-xs">
+                    <DateValueBadge value={formData.fechaRetiro} />
+                  </p>
                 )}
               </div>
             </div>
@@ -924,7 +938,9 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-slate-900 focus:outline-none"
                   />
                 ) : (
-                  <p className="font-mono text-slate-800 text-xs">{formatDateDisplay(formData.fechaFactura) || '—'}</p>
+                  <p className="font-mono text-slate-800 text-xs">
+                    <DateValueBadge value={formData.fechaFactura} />
+                  </p>
                 )}
               </div>
 
@@ -1237,15 +1253,20 @@ export const RecordDetailModal: React.FC<RecordDetailModalProps> = ({
         {/* Footer in View Mode */}
         {!isEditing && (
           <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between shrink-0">
-            <span className="text-[11px] text-slate-400">ID de Sistema: {record?.id}</span>
+            <span className="text-[11px] text-slate-400">
+              ID de Sistema: {record?.id}
+              {!manualEditEnabled && ' · Solo lectura (fuente: Excel SharePoint)'}
+            </span>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setIsEditing(true)}
-                className="px-3.5 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors"
-              >
-                Modificar
-              </button>
+              {manualEditEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setIsEditing(true)}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors"
+                >
+                  Modificar
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onClose}

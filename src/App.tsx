@@ -13,6 +13,7 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { RecordDetailModal } from './components/RecordDetailModal';
 import { GestionPasswordModal } from './components/GestionPasswordModal';
 import { SyncFeedbackModal, SyncFeedbackState } from './components/SyncFeedbackModal';
+import { ExcelSyncModal } from './components/ExcelSyncModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { OtrRecord } from './types';
 import { RAW_CSV_DATA } from './data/rawCsvData';
@@ -24,6 +25,7 @@ import {
   saveStoredRecords,
   loadStoredRecords,
   DEFAULT_APPS_SCRIPT_URL,
+  MANUAL_EDIT_ENABLED,
 } from './services/dataService';
 
 export default function App() {
@@ -47,6 +49,7 @@ export default function App() {
   // Modals state
   const [isAppsScriptModalOpen, setIsAppsScriptModalOpen] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [isExcelSyncModalOpen, setIsExcelSyncModalOpen] = useState<boolean>(false);
   const [selectedRecord, setSelectedRecord] = useState<OtrRecord | null>(null);
   const [isCreateRecordModalOpen, setIsCreateRecordModalOpen] = useState<boolean>(false);
 
@@ -192,6 +195,14 @@ export default function App() {
     savedRecord: OtrRecord,
     explicitAction?: SyncMutationAction
   ): Promise<boolean> => {
+    if (!MANUAL_EDIT_ENABLED) {
+      addToast(
+        'info',
+        'Edición manual deshabilitada',
+        'Use el botón "Sincronizar desde Excel" para actualizar los datos.'
+      );
+      return false;
+    }
     const existsAlready = records.some((r) => r.id === savedRecord.id);
     const action: SyncMutationAction =
       explicitAction || (existsAlready ? 'update' : 'create');
@@ -261,6 +272,9 @@ export default function App() {
 
   // Handler for deleting a record in Google Sheets
   const handleDeleteRecord = async (targetRecord: OtrRecord): Promise<boolean> => {
+    if (!MANUAL_EDIT_ENABLED) {
+      return false;
+    }
     const summaryParts = [
       targetRecord.serie
         ? `Serie ${targetRecord.serie}`
@@ -337,8 +351,8 @@ export default function App() {
         secondsUntilAutoRefresh={secondsUntilAutoRefresh}
         tvMode={tvMode}
         onToggleTvMode={() => setTvMode((prev) => !prev)}
-        onOpenAppsScriptModal={() => setIsAppsScriptModalOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenExcelSync={() => setIsExcelSyncModalOpen(true)}
         onLogout={handleLogout}
         totalRecordsCount={records.length}
         lastUpdated={lastUpdated}
@@ -351,16 +365,22 @@ export default function App() {
           <OperationsView
             records={records}
             onSelectRecord={(r) => setSelectedRecord(r)}
-            onOpenCreateRecord={() => setIsCreateRecordModalOpen(true)}
+            onOpenCreateRecord={() => {
+              if (MANUAL_EDIT_ENABLED) setIsCreateRecordModalOpen(true);
+            }}
             tvMode={tvMode}
+            manualEditEnabled={MANUAL_EDIT_ENABLED}
           />
         ) : (
           <ManagementView
             records={records}
             onSelectRecord={(r) => setSelectedRecord(r)}
-            onOpenCreateRecord={() => setIsCreateRecordModalOpen(true)}
+            onOpenCreateRecord={() => {
+              if (MANUAL_EDIT_ENABLED) setIsCreateRecordModalOpen(true);
+            }}
             onSaveRecord={handleSaveRecord}
             tvMode={tvMode}
+            manualEditEnabled={MANUAL_EDIT_ENABLED}
           />
         )}
       </main>
@@ -379,23 +399,38 @@ export default function App() {
         }}
       />
 
-      {/* Detail / Edit Inspection Modal */}
+      {/* Detail / View Inspection Modal */}
       <RecordDetailModal
         record={selectedRecord}
         isOpen={Boolean(selectedRecord)}
         isCreateMode={false}
+        manualEditEnabled={MANUAL_EDIT_ENABLED}
         onClose={() => setSelectedRecord(null)}
         onSave={handleSaveRecord}
         onDelete={handleDeleteRecord}
       />
 
-      {/* Create New Record Modal */}
-      <RecordDetailModal
-        record={null}
-        isOpen={isCreateRecordModalOpen}
-        isCreateMode={true}
-        onClose={() => setIsCreateRecordModalOpen(false)}
-        onSave={handleSaveRecord}
+      {/* Create New Record Modal (solo activo si MANUAL_EDIT_ENABLED = true) */}
+      {MANUAL_EDIT_ENABLED && (
+        <RecordDetailModal
+          record={null}
+          isOpen={isCreateRecordModalOpen}
+          isCreateMode={true}
+          manualEditEnabled={MANUAL_EDIT_ENABLED}
+          onClose={() => setIsCreateRecordModalOpen(false)}
+          onSave={handleSaveRecord}
+        />
+      )}
+
+      {/* Asistente de Sincronización desde Excel (SharePoint -> Google Sheets) */}
+      <ExcelSyncModal
+        isOpen={isExcelSyncModalOpen}
+        onClose={() => setIsExcelSyncModalOpen(false)}
+        appsScriptUrl={appsScriptUrl}
+        cachedRecords={records}
+        onSyncComplete={async () => {
+          await loadData(false);
+        }}
       />
 
       {/* Panel de Configuración Colapsable (Ajustes de Conexión y Planilla) */}

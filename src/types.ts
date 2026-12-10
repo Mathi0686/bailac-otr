@@ -17,6 +17,7 @@ export interface OtrRecord {
   fit?: string; // Fecha Inicio de Trabajo (FIT)
   trabajoRealizar: string;
   estado: string; // 'ENTREGADO' | 'PLANTA' | 'BAJA'
+  estadoRaw?: string; // Exact raw ESTADO value from Google Sheets for lossless Excel diffing
   fechaComprometida: string;
   fechaTT: string;
   controlEntrega: string;

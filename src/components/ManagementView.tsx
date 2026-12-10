@@ -42,10 +42,11 @@ import {
   calculateManagementKPIs,
   filterRecords,
   formatCurrency,
-  exportToCsv,
-  formatDateDisplay,
-  parseDate,
+  parseFechaSegura,
+  compareDateValues,
+  MANUAL_EDIT_ENABLED,
 } from '../services/dataService';
+import { DateValueBadge } from './DateBadge';
 import { ExportEnvioModal } from './ExportEnvioModal';
 
 ChartJS.register(
@@ -70,6 +71,7 @@ interface ManagementViewProps {
   onOpenCreateRecord?: () => void;
   onSaveRecord?: (record: OtrRecord, action?: 'create' | 'update' | 'update_invoice') => Promise<boolean>;
   tvMode: boolean;
+  manualEditEnabled?: boolean;
 }
 
 export const ManagementView: React.FC<ManagementViewProps> = ({
@@ -78,6 +80,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
   onOpenCreateRecord,
   onSaveRecord,
   tvMode,
+  manualEditEnabled = MANUAL_EDIT_ENABLED,
 }) => {
   // Current calendar year (e.g. 2026)
   const currentCalendarYear = useMemo(() => new Date().getFullYear().toString(), []);
@@ -194,7 +197,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
     'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
   ];
 
-  // Helper to extract month index (0 to 11) from record
+  // Helper to extract month index (0 to 11) from record safely ignoring date text tokens
   const getRecordMonthIndex = (r: OtrRecord): number | null => {
     if (r.periodoMonth) {
       const parts = r.periodoMonth.split('-');
@@ -203,12 +206,10 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
         if (!isNaN(m) && m >= 0 && m <= 11) return m;
       }
     }
-    const dStr = r.fechaFactura || r.fechaTT || r.fechaIngreso;
-    if (dStr) {
-      const parts = dStr.includes('/') ? dStr.split('/') : dStr.split('-');
-      if (parts.length === 3) {
-        const m = parseInt(parts[1], 10) - 1;
-        if (!isNaN(m) && m >= 0 && m <= 11) return m;
+    for (const candidate of [r.fechaFactura, r.fechaTT, r.fechaIngreso, r.fit]) {
+      const parsed = parseFechaSegura(candidate);
+      if (parsed.tipo === 'fecha') {
+        return parsed.date.getMonth();
       }
     }
     return null;
@@ -561,26 +562,27 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
         }
 
         const cli = (r.cliente || '').toUpperCase();
-        const hasRetiro = Boolean((r.fechaRetiro || '').trim());
+        const hasRetiro = parseFechaSegura(r.fechaRetiro).tipo === 'fecha';
+        const hasTT = parseFechaSegura(r.fechaTT).tipo === 'fecha';
         const hasHes = Boolean((r.hess || '').trim());
 
-        // 1. Cliente VELADERO: Se incluye únicamente si tiene cargado HES Y FECHA RETIRO
+        // 1. Cliente VELADERO: Se incluye únicamente si tiene cargado HES Y FECHA RETIRO válida
         if (cli.includes('VELADERO')) {
           return hasHes && hasRetiro;
         }
-        // 2. Cliente CERRO VANGUARDIA: Se incluye únicamente si tiene cargada FECHA RETIRO
+        // 2. Cliente CERRO VANGUARDIA: Se incluye únicamente si tiene cargada FECHA RETIRO válida
         else if (cli.includes('CERRO VANGUARDIA') || cli.includes('VANGUARDIA')) {
           return hasRetiro;
         }
         // 3. Demás Clientes: Regla estándar (sin factura asignada y entregados / terminados en taller)
         else {
-          return r.estado === 'ENTREGADO' || hasRetiro || Boolean((r.fechaTT || '').trim());
+          return r.estado === 'ENTREGADO' || hasRetiro || hasTT;
         }
       })
       .sort((a, b) => {
-        const timeA = parseDate(a.fechaRetiro || a.fechaIngreso)?.getTime() ?? 0;
-        const timeB = parseDate(b.fechaRetiro || b.fechaIngreso)?.getTime() ?? 0;
-        return timeB - timeA;
+        const keyDateA = parseFechaSegura(a.fechaRetiro).tipo === 'fecha' ? a.fechaRetiro : a.fechaIngreso;
+        const keyDateB = parseFechaSegura(b.fechaRetiro).tipo === 'fecha' ? b.fechaRetiro : b.fechaIngreso;
+        return compareDateValues(keyDateA, keyDateB, 'desc');
       });
   }, [records, activePendientesYears, pendientesSearchTerm]);
 
@@ -729,7 +731,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
               </button>
             )}
 
-            {onOpenCreateRecord && (
+            {manualEditEnabled && onOpenCreateRecord && (
               <button
                 onClick={onOpenCreateRecord}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-orange-600 hover:bg-orange-500 rounded-lg shadow-sm transition-all whitespace-nowrap"
@@ -916,7 +918,7 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                         </div>
                         <div className="flex items-center gap-1 text-[10px] text-slate-300 font-mono shrink-0 bg-slate-900/90 px-1.5 py-0.5 rounded border border-slate-700/60">
                           <Calendar className="w-2.5 h-2.5 text-amber-400" />
-                          <span>{formatDateDisplay(r.fechaIngreso) || '—'}</span>
+                          <DateValueBadge value={r.fechaIngreso} />
                         </div>
                       </div>
 
@@ -1099,7 +1101,9 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                 <th className="py-3 px-3 whitespace-nowrap">O. C.</th>
                 <th className="py-3 px-3 text-center whitespace-nowrap">F. Retiro</th>
                 <th className="py-3 px-3 text-right whitespace-nowrap">Tarifa ($)</th>
-                <th className="py-3 px-3 whitespace-nowrap min-w-[200px]">Cargar N° Factura</th>
+                <th className="py-3 px-3 whitespace-nowrap min-w-[180px]">
+                  {manualEditEnabled ? 'Cargar N° Factura' : 'Estado Facturación'}
+                </th>
                 <th className="py-3 px-3 text-center whitespace-nowrap">Acción</th>
               </tr>
             </thead>
@@ -1160,52 +1164,58 @@ export const ManagementView: React.FC<ManagementViewProps> = ({
                         {r.oc || '—'}
                       </td>
                       <td className="py-2.5 px-3 font-mono text-center text-slate-800 font-semibold whitespace-nowrap">
-                        {formatDateDisplay(r.fechaRetiro) || '—'}
+                        <DateValueBadge value={r.fechaRetiro} />
                       </td>
                       <td className="py-2.5 px-3 font-mono text-right font-bold text-orange-600 whitespace-nowrap">
                         {r.precioFormatted || formatCurrency(r.precio)}
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            value={currentInput}
-                            disabled={isSaving}
-                            onChange={(e) =>
-                              setInvoiceInputs((prev) => ({
-                                ...prev,
-                                [r.id]: e.target.value,
-                              }))
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !savingInvoiceId && currentInput.trim()) {
-                                e.preventDefault();
-                                handleSaveInvoice(r);
+                        {manualEditEnabled ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={currentInput}
+                              disabled={isSaving}
+                              onChange={(e) =>
+                                setInvoiceInputs((prev) => ({
+                                  ...prev,
+                                  [r.id]: e.target.value,
+                                }))
                               }
-                            }}
-                            placeholder="Ej. B-00124..."
-                            className="w-32 px-2 py-1 text-xs font-mono font-bold bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleSaveInvoice(r)}
-                            disabled={!currentInput.trim() || Boolean(savingInvoiceId)}
-                            className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-xs transition-all whitespace-nowrap"
-                            title="Guardar factura en Google Sheets"
-                          >
-                            {isSaving ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                                <span>Guardando en Google Sheets...</span>
-                              </>
-                            ) : (
-                              <>
-                                <Check className="w-3 h-3 shrink-0" />
-                                <span>Guardar</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !savingInvoiceId && currentInput.trim()) {
+                                  e.preventDefault();
+                                  handleSaveInvoice(r);
+                                }
+                              }}
+                              placeholder="Ej. B-00124..."
+                              className="w-32 px-2 py-1 text-xs font-mono font-bold bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleSaveInvoice(r)}
+                              disabled={!currentInput.trim() || Boolean(savingInvoiceId)}
+                              className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg shadow-xs transition-all whitespace-nowrap"
+                              title="Guardar factura en Google Sheets"
+                            >
+                              {isSaving ? (
+                                <>
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                  <span>Guardando en Google Sheets...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Check className="w-3 h-3 shrink-0" />
+                                  <span>Guardar</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                            Pendiente (cargar en Excel)
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
                         <button

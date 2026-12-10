@@ -8,6 +8,9 @@ export const DEFAULT_APPS_SCRIPT_URL =
 export const DEFAULT_SPREADSHEET_URL =
   'https://docs.google.com/spreadsheets/d/1q_7uygfvQJW72jk2FLpOedNbo0KBnHpNn8-2B8PNCok/edit?usp=sharing';
 
+// Fuente única de datos: Excel SharePoint -> App (deshabilita altas/ediciones/bajas manuales en la UI)
+export const MANUAL_EDIT_ENABLED = false;
+
 // Parse monetary values like "$ 6.629,42", "$ 2,250.00", " $ 10.549,00 ", "$ 472.00", or "-"
 export function parsePrice(val: string | number | undefined | null): number {
   if (val === undefined || val === null) return 0;
@@ -64,84 +67,320 @@ export function formatCurrency(amount: number): string {
   }).format(amount);
 }
 
-// Parse dates in format DD/MM/YYYY or M/D/YYYY or YYYY-MM-DD
-export function parseDate(dateStr: string | undefined | null): Date | null {
-  if (!dateStr) return null;
-  const clean = String(dateStr).trim();
-  if (!clean || clean.toLowerCase() === 'sinfecha' || clean.toLowerCase() === 'baja' || clean === '-') {
-    return null;
-  }
+export const DATE_TEXT_TOKENS = ['BAJA', 'SINFECHA', 'ATEN.'] as const;
 
-  // Format DD/MM/YYYY or M/D/YYYY
-  const slashParts = clean.split('/');
-  if (slashParts.length === 3) {
-    let p1 = parseInt(slashParts[0], 10);
-    let p2 = parseInt(slashParts[1], 10);
-    let year = parseInt(slashParts[2], 10);
-    if (!isNaN(p1) && !isNaN(p2) && !isNaN(year)) {
-      const fullYear = year < 100 ? 2000 + year : year;
-      let day = p1;
-      let month = p2 - 1;
-      // In Argentina / Latin America standard is DD/MM/YYYY
-      // If p2 > 12 -> it was MM/DD/YYYY, swap them
-      if (p2 > 12) {
-        day = p2;
-        month = p1 - 1;
-      }
-      const d = new Date(fullYear, month, day);
-      if (!isNaN(d.getTime())) return d;
-    }
-  }
+export type ParsedFechaSegura =
+  | { tipo: 'fecha'; date: Date }
+  | { tipo: 'token'; texto: string }
+  | { tipo: 'vacio' };
 
-  // Format YYYY-MM-DD
-  const dashParts = clean.split('-');
-  if (dashParts.length === 3) {
-    if (dashParts[0].length === 4) {
-      const year = parseInt(dashParts[0], 10);
-      const month = parseInt(dashParts[1], 10) - 1;
-      const day = parseInt(dashParts[2].slice(0, 2), 10);
-      const d = new Date(year, month, day);
-      if (!isNaN(d.getTime())) return d;
-    } else {
-      let p1 = parseInt(dashParts[0], 10);
-      let p2 = parseInt(dashParts[1], 10);
-      let year = parseInt(dashParts[2], 10);
-      if (!isNaN(p1) && !isNaN(p2) && !isNaN(year)) {
-        const fullYear = year < 100 ? 2000 + year : year;
-        let day = p1;
-        let month = p2 - 1;
-        if (p2 > 12) {
-          day = p2;
-          month = p1 - 1;
-        }
-        const d = new Date(fullYear, month, day);
-        if (!isNaN(d.getTime())) return d;
-      }
-    }
-  }
-
-  // Fallback to standard Date parse
-  const parsed = new Date(clean);
-  return isNaN(parsed.getTime()) ? null : parsed;
+/**
+ * Normaliza un posible token textual en columna de fecha (trim + mayúsculas + espacios colapsados).
+ * Devuelve el token si pertenece a DATE_TEXT_TOKENS, o null en caso contrario.
+ */
+export function normalizeDateToken(valor: unknown): string | null {
+  if (valor === null || valor === undefined) return null;
+  const normalized = String(valor).trim().toUpperCase().replace(/\s+/g, ' ');
+  if (!normalized) return null;
+  return (DATE_TEXT_TOKENS as readonly string[]).includes(normalized) ? normalized : null;
 }
 
-// Formateador Global Homogéneo de Fechas en formato DD/MM/AAAA (ej. 24/10/2026)
-export function formatDateDisplay(dateVal: string | undefined | null): string {
-  if (!dateVal) return '-';
-  const clean = String(dateVal).trim();
-  if (!clean || clean === '-' || clean.toLowerCase() === 'sinfecha' || clean.toLowerCase() === 'baja') {
-    return '-';
+function buildValidLocalDate(year: number, month: number, day: number): Date | null {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 2000 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return null;
+  }
+  const d = new Date(year, month - 1, day);
+  if (
+    isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day
+  ) {
+    return null;
+  }
+  return d;
+}
+
+/**
+ * Utilidad única y segura para parsear fechas y tokens válidos en columnas de fecha.
+ * Acepta "m/d/yyyy" (salida de doGet), "dd/mm/yyyy", ISO "yyyy-mm-dd", y objetos Date.
+ * Nunca lanza excepciones ni devuelve Invalid Date.
+ */
+export function parseFechaSegura(valor: unknown): ParsedFechaSegura {
+  try {
+    if (valor === null || valor === undefined) {
+      return { tipo: 'vacio' };
+    }
+
+    if (valor instanceof Date) {
+      if (isNaN(valor.getTime())) return { tipo: 'vacio' };
+      const valid = buildValidLocalDate(valor.getFullYear(), valor.getMonth() + 1, valor.getDate());
+      return valid ? { tipo: 'fecha', date: valid } : { tipo: 'vacio' };
+    }
+
+    const clean = String(valor).trim();
+    if (!clean || clean === '-' || clean === '—') {
+      return { tipo: 'vacio' };
+    }
+
+    const token = normalizeDateToken(clean);
+    if (token) {
+      return { tipo: 'token', texto: token };
+    }
+
+    // 1. Formato ISO yyyy-mm-dd (con o sin sufijo horario)
+    const isoMatch = clean.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/);
+    if (isoMatch) {
+      const y = parseInt(isoMatch[1], 10);
+      const m = parseInt(isoMatch[2], 10);
+      const d = parseInt(isoMatch[3], 10);
+      const valid = buildValidLocalDate(y, m, d);
+      return valid ? { tipo: 'fecha', date: valid } : { tipo: 'vacio' };
+    }
+
+    // 2. Formato con barras: "m/d/yyyy" (doGet) o "dd/mm/yyyy" (AR normalizado)
+    const slashMatch = clean.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+    if (slashMatch) {
+      const s1 = slashMatch[1];
+      const s2 = slashMatch[2];
+      const p1 = parseInt(s1, 10);
+      const p2 = parseInt(s2, 10);
+      const yRaw = parseInt(slashMatch[3], 10);
+      const fullYear = yRaw < 100 ? 2000 + yRaw : yRaw;
+
+      let day: number;
+      let month: number;
+      if (p1 > 12) {
+        day = p1;
+        month = p2;
+      } else if (p2 > 12) {
+        month = p1;
+        day = p2;
+      } else if (s1.length === 2 && s2.length === 2) {
+        // Cero-relleno dd/mm/yyyy (formato interno ya normalizado)
+        day = p1;
+        month = p2;
+      } else {
+        // Sin cero-relleno m/d/yyyy (formato devuelto por doGet)
+        month = p1;
+        day = p2;
+      }
+
+      const valid = buildValidLocalDate(fullYear, month, day);
+      return valid ? { tipo: 'fecha', date: valid } : { tipo: 'vacio' };
+    }
+
+    // 3. Formato dd-mm-yyyy con guiones
+    const dashArMatch = clean.match(/^(\d{1,2})-(\d{1,2})-(\d{2,4})$/);
+    if (dashArMatch) {
+      const p1 = parseInt(dashArMatch[1], 10);
+      const p2 = parseInt(dashArMatch[2], 10);
+      const yRaw = parseInt(dashArMatch[3], 10);
+      const fullYear = yRaw < 100 ? 2000 + yRaw : yRaw;
+      const day = p2 > 12 ? p2 : p1;
+      const month = p2 > 12 ? p1 : p2;
+      const valid = buildValidLocalDate(fullYear, month, day);
+      return valid ? { tipo: 'fecha', date: valid } : { tipo: 'vacio' };
+    }
+
+    return { tipo: 'vacio' };
+  } catch {
+    return { tipo: 'vacio' };
+  }
+}
+
+/**
+ * Compara dos valores de fecha para ordenamiento seguro.
+ * Las fechas reales siempre se ordenan primero (desc o asc) y los tokens / vacíos quedan al final.
+ */
+export function compareDateValues(
+  aVal: unknown,
+  bVal: unknown,
+  direction: 'asc' | 'desc' = 'desc'
+): number {
+  const pa = parseFechaSegura(aVal);
+  const pb = parseFechaSegura(bVal);
+
+  const hasA = pa.tipo === 'fecha';
+  const hasB = pb.tipo === 'fecha';
+  if (hasA && !hasB) return -1;
+  if (!hasA && hasB) return 1;
+  if (!hasA && !hasB) {
+    if (pa.tipo === 'token' && pb.tipo === 'vacio') return -1;
+    if (pa.tipo === 'vacio' && pb.tipo === 'token') return 1;
+    return 0;
   }
 
-  const d = parseDate(clean);
-  if (!d || isNaN(d.getTime())) {
-    return clean;
-  }
+  const diff =
+    (pa as { tipo: 'fecha'; date: Date }).date.getTime() -
+    (pb as { tipo: 'fecha'; date: Date }).date.getTime();
+  return direction === 'desc' ? -diff : diff;
+}
 
+/**
+ * Pruebas simples de auto-verificación para parseFechaSegura.
+ */
+export function runParseFechaSeguraTests(): {
+  passed: number;
+  failed: number;
+  results: Array<{ label: string; ok: boolean; actual: string }>;
+} {
+  const cases: Array<{ label: string; input: unknown; check: (r: ParsedFechaSegura) => boolean }> = [
+    {
+      label: '"BAJA"',
+      input: 'BAJA',
+      check: (r) => r.tipo === 'token' && r.texto === 'BAJA',
+    },
+    {
+      label: '"baja "',
+      input: 'baja ',
+      check: (r) => r.tipo === 'token' && r.texto === 'BAJA',
+    },
+    {
+      label: '"SINFECHA"',
+      input: 'SINFECHA',
+      check: (r) => r.tipo === 'token' && r.texto === 'SINFECHA',
+    },
+    {
+      label: '"ATEN."',
+      input: 'ATEN.',
+      check: (r) => r.tipo === 'token' && r.texto === 'ATEN.',
+    },
+    {
+      label: '""',
+      input: '',
+      check: (r) => r.tipo === 'vacio',
+    },
+    {
+      label: 'null',
+      input: null,
+      check: (r) => r.tipo === 'vacio',
+    },
+    {
+      label: '"2/9/2026"',
+      input: '2/9/2026',
+      check: (r) =>
+        r.tipo === 'fecha' &&
+        r.date.getFullYear() === 2026 &&
+        r.date.getMonth() === 1 &&
+        r.date.getDate() === 9,
+    },
+    {
+      label: '"2026-02-09"',
+      input: '2026-02-09',
+      check: (r) =>
+        r.tipo === 'fecha' &&
+        r.date.getFullYear() === 2026 &&
+        r.date.getMonth() === 1 &&
+        r.date.getDate() === 9,
+    },
+    {
+      label: '"S3Y001582"',
+      input: 'S3Y001582',
+      check: (r) => r.tipo === 'vacio',
+    },
+  ];
+
+  const results = cases.map((c) => {
+    const out = parseFechaSegura(c.input);
+    const ok = c.check(out);
+    const actual =
+      out.tipo === 'fecha'
+        ? `fecha(${out.date.getFullYear()}-${String(out.date.getMonth() + 1).padStart(2, '0')}-${String(out.date.getDate()).padStart(2, '0')})`
+        : out.tipo === 'token'
+        ? `token(${out.texto})`
+        : 'vacio';
+    return { label: c.label, ok, actual };
+  });
+
+  const passed = results.filter((r) => r.ok).length;
+  return { passed, failed: results.length - passed, results };
+}
+
+// Parse dates strictly via parseFechaSegura (returns Date | null, never Invalid Date)
+export function parseDate(dateStr: string | Date | undefined | null): Date | null {
+  const parsed = parseFechaSegura(dateStr);
+  return parsed.tipo === 'fecha' ? parsed.date : null;
+}
+
+// Formateador Global Homogéneo de Fechas: DD/MM/AAAA, o token literal (BAJA, SINFECHA, ATEN.), o '-'
+export function formatDateDisplay(dateVal: string | Date | undefined | null): string {
+  const parsed = parseFechaSegura(dateVal);
+  if (parsed.tipo === 'token') return parsed.texto;
+  if (parsed.tipo === 'vacio') return '-';
+
+  const d = parsed.date;
   const day = String(d.getDate()).padStart(2, '0');
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const year = d.getFullYear();
   return `${day}/${month}/${year}`;
+}
+
+/**
+ * Normaliza fechas provenientes de Google Apps Script (doGet devuelve M/D/YYYY)
+ * o CSV legado al formato estándar argentino DD/MM/YYYY, preservando tokens como 'BAJA', 'SINFECHA', 'ATEN.'.
+ */
+export function normalizeIncomingUsDate(dateVal: string | undefined | null): string {
+  if (!dateVal) return '';
+  const clean = String(dateVal).trim();
+  if (!clean || clean === '-' || clean === '—') return '';
+
+  const token = normalizeDateToken(clean);
+  if (token) return token;
+
+  const slashMatch = clean.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (slashMatch) {
+    const s1 = slashMatch[1];
+    const s2 = slashMatch[2];
+    const p1 = parseInt(s1, 10);
+    const p2 = parseInt(s2, 10);
+    const yRaw = parseInt(slashMatch[3], 10);
+    const fullYear = yRaw < 100 ? 2000 + yRaw : yRaw;
+
+    // Si p1 > 12 o ambos vienen con cero a la izquierda (dd/mm/yyyy), conservar dd/mm; de lo contrario Apps Script envía M/D/YYYY
+    let day = p2;
+    let month = p1;
+    if (p1 > 12) {
+      day = p1;
+      month = p2;
+    } else if (p2 > 12) {
+      month = p1;
+      day = p2;
+    } else if (s1.length === 2 && s2.length === 2) {
+      day = p1;
+      month = p2;
+    }
+
+    const valid = buildValidLocalDate(fullYear, month, day);
+    if (valid) {
+      return `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}/${fullYear}`;
+    }
+    return clean;
+  }
+
+  const dashMatch = clean.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (dashMatch) {
+    const valid = buildValidLocalDate(
+      parseInt(dashMatch[1], 10),
+      parseInt(dashMatch[2], 10),
+      parseInt(dashMatch[3], 10)
+    );
+    if (valid) {
+      return `${dashMatch[3].padStart(2, '0')}/${dashMatch[2].padStart(2, '0')}/${dashMatch[1]}`;
+    }
+  }
+
+  return clean;
 }
 
 export function differenceInDays(d1: Date | null, d2: Date | null): number | null {
@@ -202,7 +441,7 @@ export function parseRawCsvToRecords(csvText: string): OtrRecord[] {
     };
 
     const cliente = getValue('CLIENTE') || 'CLIENTE NO DEFINIDO';
-    const fechaIngreso = getValue('FECHA_INGRESO') || getValue('FECHA INGRESO');
+    const fechaIngreso = normalizeIncomingUsDate(getValue('FECHA_INGRESO') || getValue('FECHA INGRESO'));
     const remitoIngreso = getValue('REMITO_INGRESO') || getValue('REMITO INGRESO');
     const envioRaw = getValue('ENVIO') || getValue('LOTE_ENVIO') || getValue('REMITO_ENVIO') || '';
     const envio = envioRaw.trim();
@@ -216,7 +455,7 @@ export function parseRawCsvToRecords(csvText: string): OtrRecord[] {
     const cantLote = getValue('CANT_LOTE') || getValue('CANT. LOTE');
     const nroInterno = getValue('NRO_INTERNO') || getValue('HOJA DE RUTA-NRO INTERNO') || '';
     const nCotizacion = getValue('N_COTIZACION') || getValue('N° COTIZACION') || '';
-    const fit = getValue('FIT') || getValue('F.I.T.') || getValue('FECHA_INICIO') || getValue('FECHA INICIO') || '';
+    const fit = normalizeIncomingUsDate(getValue('FIT') || getValue('F.I.T.') || getValue('FECHA_INICIO') || getValue('FECHA INICIO') || '');
     const trabajoRealizar = getValue('TRABAJO_A_REALIZAR') || getValue('TRABAJO A REALIZAR') || 'REPARACION';
     const estadoRaw = getValue('ESTADO') || '';
     
@@ -227,15 +466,15 @@ export function parseRawCsvToRecords(csvText: string): OtrRecord[] {
     else if (estado.includes('BAJA')) estado = 'BAJA';
     else if (!estado) estado = 'ENTREGADO';
 
-    const fechaComprometida = getValue('FECHA_COMPROMETIDA') || getValue('FECHA COMPROMETIDA');
-    const fechaTT = getValue('FECHA_TT') || getValue('FECHA TT');
+    const fechaComprometida = normalizeIncomingUsDate(getValue('FECHA_COMPROMETIDA') || getValue('FECHA COMPROMETIDA'));
+    const fechaTT = normalizeIncomingUsDate(getValue('FECHA_TT') || getValue('FECHA TT'));
     const controlEntrega = getValue('CONTROL_ENTREGA') || getValue('CONTROL ENTREGA');
     const remitoSalida = getValue('REMITO_SALIDA') || getValue('REMITO SALIDA');
-    const fechaRetiro = getValue('FECHA_RETIRO') || getValue('FECHA RETIRO');
+    const fechaRetiro = normalizeIncomingUsDate(getValue('FECHA_RETIRO') || getValue('FECHA RETIRO'));
     const rawPrecio = getValue('PRECIO');
     const oc = getValue('OC') || getValue('O. C.');
     const factura = getValue('FACTURA') || '';
-    const fechaFactura = getValue('FECHA_FACTURA') || getValue('FECHA FACTURA');
+    const fechaFactura = normalizeIncomingUsDate(getValue('FECHA_FACTURA') || getValue('FECHA FACTURA'));
     const hess = getValue('HESS') || '';
 
     // Document links
@@ -429,7 +668,10 @@ export function filterRecords(records: OtrRecord[], filters: FilterState): OtrRe
         r.solped.toLowerCase().includes(q) ||
         r.oc.toLowerCase().includes(q) ||
         r.trabajoRealizar.toLowerCase().includes(q) ||
-        r.factura.toLowerCase().includes(q);
+        r.factura.toLowerCase().includes(q) ||
+        (r.envio || '').toLowerCase().includes(q) ||
+        (r.nCotizacion || '').toLowerCase().includes(q) ||
+        (r.hess || '').toLowerCase().includes(q);
       if (!matchSearch) return false;
     }
     return true;
@@ -530,7 +772,7 @@ export function recalculateRecordMetrics(input: Partial<OtrRecord>): OtrRecord {
   };
 }
 
-const STORAGE_KEY = 'bailac_otr_records_v2_2';
+const STORAGE_KEY = 'bailac_otr_records_v2_3';
 
 export function saveStoredRecords(records: OtrRecord[]): void {
   try {
@@ -542,7 +784,7 @@ export function saveStoredRecords(records: OtrRecord[]): void {
 
 export function loadStoredRecords(): OtrRecord[] | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('bailac_otr_records_v2');
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.length > 0) {
@@ -582,34 +824,37 @@ export async function fetchFromAppsScript(webAppUrl: string): Promise<OtrRecord[
   return rawList.map((item: any, idx: number) => {
     const rawPrecio = item.PRECIO || item.precio || 0;
     const precio = parsePrice(rawPrecio);
-    const fechaIngreso = (item.FECHA_INGRESO || item.fechaIngreso || '').trim();
+    const fechaIngreso = normalizeIncomingUsDate(item.FECHA_INGRESO || item.fechaIngreso || '');
     // FIT: exact value from Google Sheets (stays empty if empty in the sheet)
-    const fit = (item.FIT !== undefined && item.FIT !== null ? String(item.FIT) : (item.fit || '')).trim();
+    const fit = normalizeIncomingUsDate(item.FIT !== undefined && item.FIT !== null ? String(item.FIT) : (item.fit || ''));
     const remitoSalida = (item.REMITO_SALIDA || item.remitoSalida || '').trim();
-    const fechaRetiro = (item.FECHA_RETIRO || item.fechaRetiro || '').trim();
+    const fechaRetiro = normalizeIncomingUsDate(item.FECHA_RETIRO || item.fechaRetiro || '');
+    const fechaComprometida = normalizeIncomingUsDate(item.FECHA_COMPROMETIDA || item.fechaComprometida || '');
+    const fechaTT = normalizeIncomingUsDate(item.FECHA_TT || item.fechaTT || '');
+    const fechaFactura = normalizeIncomingUsDate(item.FECHA_FACTURA || item.fechaFactura || '');
+
     const dIngreso = parseDate(fechaIngreso);
     // Filtro estricto: Si FIT está vacío, EXCLUYE el registro del cálculo (no usar FECHA_INGRESO)
     const dFIT = parseDate(fit);
-    const dTT = parseDate(item.FECHA_TT || item.fechaTT);
-    const dComprometida = parseDate(item.FECHA_COMPROMETIDA || item.fechaComprometida);
+    const dTT = parseDate(fechaTT);
+    const dComprometida = parseDate(fechaComprometida);
     const dRetiro = parseDate(fechaRetiro);
     const estado = (item.ESTADO || item.estado || 'ENTREGADO').trim().toUpperCase();
 
+    const diasProcesoRaw = dFIT && dTT ? differenceInDays(dFIT, dTT) : null;
     // KPI "Días Promedio Proceso": FECHA_TT vs FIT (Filtro estricto: requiere FIT y FECHA_TT)
-    const diasProceso = dFIT && dTT && differenceInDays(dFIT, dTT) !== null && differenceInDays(dFIT, dTT)! >= 0
-      ? differenceInDays(dFIT, dTT)
-      : null;
+    const diasProceso = diasProcesoRaw !== null && diasProcesoRaw >= 0 ? diasProcesoRaw : null;
 
+    const diasRetiroRaw = dFIT && dRetiro ? differenceInDays(dFIT, dRetiro) : null;
     // KPI "Días Promedio Retiro": FECHA_RETIRO vs FIT (Filtro estricto: requiere FIT y FECHA_RETIRO)
-    const diasRetiro = dFIT && dRetiro && differenceInDays(dFIT, dRetiro) !== null && differenceInDays(dFIT, dRetiro)! >= 0
-      ? differenceInDays(dFIT, dRetiro)
-      : null;
+    const diasRetiro = diasRetiroRaw !== null && diasRetiroRaw >= 0 ? diasRetiroRaw : null;
 
-    const diasAtraso = dComprometida && dTT ? Math.max(0, differenceInDays(dComprometida, dTT) || 0) : null;
+    const diasAtrasoRaw = dComprometida && dTT ? differenceInDays(dComprometida, dTT) : null;
+    const diasAtraso = diasAtrasoRaw !== null ? Math.max(0, diasAtrasoRaw) : null;
 
     let periodoYear: number | null = null;
     let periodoMonth: string | null = null;
-    const baseDate = dIngreso || dFIT || dTT;
+    const baseDate = dIngreso || dFIT || dTT || parseDate(fechaFactura);
     if (baseDate) {
       periodoYear = baseDate.getFullYear();
       periodoMonth = `${baseDate.getFullYear()}-${String(baseDate.getMonth() + 1).padStart(2, '0')}`;
@@ -638,8 +883,9 @@ export async function fetchFromAppsScript(webAppUrl: string): Promise<OtrRecord[
       fit,
       trabajoRealizar: (item.TRABAJO_A_REALIZAR || item.trabajoRealizar || 'REPARACION').trim(),
       estado: estado.includes('PLANTA') ? 'PLANTA' : estado.includes('BAJA') ? 'BAJA' : 'ENTREGADO',
-      fechaComprometida: (item.FECHA_COMPROMETIDA || item.fechaComprometida || '').trim(),
-      fechaTT: (item.FECHA_TT || item.fechaTT || '').trim(),
+      estadoRaw: (item.ESTADO ?? item.estado ?? '').toString().trim().toUpperCase().replace(/\s+/g, ' '),
+      fechaComprometida,
+      fechaTT,
       controlEntrega: (item.CONTROL_ENTREGA || item.controlEntrega || '').trim(),
       remitoSalida,
       fechaRetiro,
@@ -647,7 +893,7 @@ export async function fetchFromAppsScript(webAppUrl: string): Promise<OtrRecord[
       precioFormatted: formatCurrency(precio),
       oc: (item.OC || item.oc || item['O. C.'] || item['O.C.'] || '').trim(),
       factura: (item.FACTURA || item.factura || '').trim(),
-      fechaFactura: (item.FECHA_FACTURA || item.fechaFactura || '').trim(),
+      fechaFactura,
       hess: (item.HESS || item.hess || item.HES || item.hes || '').trim(),
       linkFactura: (item.LINK_FACTURA || item.linkFactura || item.LINK_FAC || '').trim(),
       linkOc: (item.LINK_OC || item.linkOc || item.LINK_ORDEN_COMPRA || '').trim(),
@@ -848,80 +1094,568 @@ export async function syncMutationToAppsScript(
   };
 }
 
+export type ImportBatchOp = 'create' | 'update';
+
+export interface ImportBatchItem {
+  op: ImportBatchOp;
+  key: {
+    cliente: string;
+    serie: string;
+    remitoIngreso: string;
+    fechaIngreso: string; // yyyy-mm-dd
+  };
+  rowNumber?: number | null;
+  data: Record<string, string | number>;
+}
+
+export interface ImportBatchResultItem {
+  index: number;
+  status: 'ok' | 'error';
+  rowNumber: number | null;
+  code: string;
+  message: string;
+}
+
+export interface ImportBatchSummary {
+  created: number;
+  updated: number;
+  errors: number;
+}
+
+export interface ImportBatchProgress {
+  completedItems: number;
+  totalItems: number;
+  batchIndex: number;
+  totalBatches: number;
+  summary: ImportBatchSummary;
+}
+
+export interface ImportBatchResponse {
+  success: boolean;
+  action: 'import_batch';
+  backupSheetName: string | null;
+  summary: ImportBatchSummary;
+  results: ImportBatchResultItem[];
+}
+
+/**
+ * Envía ítems de importación en lotes de hasta 100 al endpoint action="import_batch"
+ * de Google Apps Script, reportando progreso por lote.
+ */
+export async function sendImportBatchToAppsScript(
+  webAppUrl: string,
+  items: ImportBatchItem[],
+  onProgress?: (progress: ImportBatchProgress) => void,
+  userLabel?: string
+): Promise<ImportBatchResponse> {
+  const url = (webAppUrl || '').trim();
+  if (!url) {
+    throw new Error(
+      'No hay una URL activa de Google Apps Script configurada. Vincule el endpoint en el Panel de Configuración para guardar en Google Sheets.'
+    );
+  }
+
+  if (!items || items.length === 0) {
+    return {
+      success: true,
+      action: 'import_batch',
+      backupSheetName: null,
+      summary: { created: 0, updated: 0, errors: 0 },
+      results: [],
+    };
+  }
+
+  const BATCH_SIZE = 100;
+  const totalBatches = Math.ceil(items.length / BATCH_SIZE);
+  const aggregatedSummary: ImportBatchSummary = { created: 0, updated: 0, errors: 0 };
+  const aggregatedResults: ImportBatchResultItem[] = [];
+  let firstBackupSheetName: string | null = null;
+
+  for (let b = 0; b < totalBatches; b++) {
+    const startIdx = b * BATCH_SIZE;
+    const chunk = items.slice(startIdx, startIdx + BATCH_SIZE);
+
+    const payload = {
+      action: 'import_batch',
+      skipBackup: b > 0,
+      user: userLabel || '',
+      items: chunk,
+    };
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        mode: 'cors',
+        redirect: 'follow',
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch (networkErr: any) {
+      throw new Error(
+        `Fallo de red o conexión CORS en lote ${b + 1}/${totalBatches} (${networkErr?.message || 'Sin respuesta del servidor'}).`
+      );
+    }
+
+    const rawText = await response.text();
+    const htmlError = extractAppsScriptHtmlError(rawText);
+
+    if (!response.ok) {
+      throw new Error(
+        htmlError || `Error HTTP ${response.status} en lote ${b + 1}/${totalBatches}: ${response.statusText || rawText.slice(0, 180)}`
+      );
+    }
+    if (htmlError) {
+      throw new Error(htmlError);
+    }
+
+    let json: any = null;
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        `La respuesta del servidor en lote ${b + 1}/${totalBatches} no es un JSON válido: ${rawText.slice(0, 180) || 'Respuesta vacía'}`
+      );
+    }
+
+    if (!json || json.success === false || Boolean(json.error)) {
+      throw new Error(
+        String(json?.error || json?.message || `Error en lote ${b + 1}/${totalBatches} al procesar import_batch.`)
+      );
+    }
+
+    if (b === 0 && json.backupSheetName) {
+      firstBackupSheetName = String(json.backupSheetName);
+    }
+
+    const batchSummary = json.summary || {};
+    aggregatedSummary.created += Number(batchSummary.created || 0);
+    aggregatedSummary.updated += Number(batchSummary.updated || 0);
+    aggregatedSummary.errors += Number(batchSummary.errors || 0);
+
+    const chunkResults: any[] = Array.isArray(json.results) ? json.results : [];
+    for (const r of chunkResults) {
+      aggregatedResults.push({
+        index: startIdx + Number(r.index || 0),
+        status: r.status === 'ok' ? 'ok' : 'error',
+        rowNumber: r.rowNumber !== undefined && r.rowNumber !== null ? Number(r.rowNumber) : null,
+        code: String(r.code || ''),
+        message: String(r.message || ''),
+      });
+    }
+
+    if (onProgress) {
+      onProgress({
+        completedItems: Math.min(startIdx + chunk.length, items.length),
+        totalItems: items.length,
+        batchIndex: b + 1,
+        totalBatches,
+        summary: { ...aggregatedSummary },
+      });
+    }
+  }
+
+  return {
+    success: true,
+    action: 'import_batch',
+    backupSheetName: firstBackupSheetName,
+    summary: aggregatedSummary,
+    results: aggregatedResults,
+  };
+}
+
+/**
+ * Determina si un neumático figura dado de BAJA (en ESTADO, TRABAJO, FACTURA o columnas de fecha).
+ */
+export function isRecordBaja(r: OtrRecord): boolean {
+  if (!r) return false;
+  const estado = (r.estado || '').trim().toUpperCase();
+  const trabajo = (r.trabajoRealizar || '').trim().toUpperCase();
+  const factura = (r.factura || '').trim().toUpperCase();
+  const ctrl = (r.controlEntrega || '').trim().toUpperCase();
+
+  return (
+    estado === 'BAJA' ||
+    estado.includes('BAJA') ||
+    trabajo.includes('BAJA') ||
+    factura === 'BAJA' ||
+    normalizeDateToken(r.fechaTT) === 'BAJA' ||
+    normalizeDateToken(r.fechaComprometida) === 'BAJA' ||
+    normalizeDateToken(r.fechaRetiro) === 'BAJA' ||
+    normalizeDateToken(r.fechaFactura) === 'BAJA' ||
+    ctrl === 'BAJA'
+  );
+}
+
+export const ENVIO_GROUP_SEP = ':::';
+
+/**
+ * Normaliza un código/etiqueta de ENVIO preservando tanto el formato nuevo ("1° ENVIO 2026")
+ * como los valores históricos ya cargados ("E3", "E7"). Devuelve "" si es vacío o inválido.
+ */
+export function normalizeEnvioLabel(val?: string | null): string {
+  if (val === null || val === undefined) return '';
+  let s = String(val)
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[ºª]/g, '°')
+    .toUpperCase();
+  if (!s) return '';
+  s = s.replace(/ENVÍO/g, 'ENVIO');
+  if (s === '-' || s === '—' || s === 'SIN ENVIO' || s === 'SIN LOTE' || s === 'N/A') {
+    return '';
+  }
+  return s;
+}
+
+export function isValidEnvioValue(val?: string | null): boolean {
+  return normalizeEnvioLabel(val) !== '';
+}
+
+export type EnvioSelection = 'ALL' | { cliente: string; envio: string } | string;
+
+export function encodeEnvioGroupKey(cliente: string, envio: string): string {
+  const cli = (cliente || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  const env = normalizeEnvioLabel(envio);
+  return `${cli}${ENVIO_GROUP_SEP}${env}`;
+}
+
+export function decodeEnvioSelection(
+  selection: EnvioSelection
+): { isAll: boolean; cliente: string; envio: string } {
+  if (!selection || selection === 'ALL' || selection === 'TODOS') {
+    return { isAll: true, cliente: '', envio: '' };
+  }
+  if (typeof selection === 'object') {
+    return {
+      isAll: false,
+      cliente: (selection.cliente || '').trim().toUpperCase().replace(/\s+/g, ' '),
+      envio: normalizeEnvioLabel(selection.envio),
+    };
+  }
+  const str = String(selection).trim();
+  if (str === '__SIN_LOTE__' || str === 'SIN_LOTE' || str === 'VACIO') {
+    return { isAll: false, cliente: '', envio: '' };
+  }
+  if (str.includes(ENVIO_GROUP_SEP)) {
+    const [rawCli, ...rest] = str.split(ENVIO_GROUP_SEP);
+    return {
+      isAll: false,
+      cliente: (rawCli || '').trim().toUpperCase().replace(/\s+/g, ' '),
+      envio: normalizeEnvioLabel(rest.join(ENVIO_GROUP_SEP)),
+    };
+  }
+  return {
+    isAll: false,
+    cliente: '',
+    envio: normalizeEnvioLabel(str),
+  };
+}
+
+/**
+ * Filtra los registros correspondientes a un lote de envío por CLIENTE + ENVIO (o todos los asignados).
+ * Regla de negocio: si ENVIO está vacío, el registro queda siempre fuera de la exportación.
+ */
+export function filterEnvioRecords(records: OtrRecord[], envioSelection: EnvioSelection): OtrRecord[] {
+  const safeRecords = Array.isArray(records) ? records : [];
+  const decoded = decodeEnvioSelection(envioSelection);
+
+  if (!decoded.isAll && !decoded.envio) {
+    return [];
+  }
+
+  return safeRecords.filter(r => {
+    if (!r) return false;
+    const normEnvio = normalizeEnvioLabel(r.envio);
+    if (!normEnvio) return false; // Registros con ENVIO vacío quedan fuera
+    if (decoded.isAll) return true;
+    if (normEnvio !== decoded.envio) return false;
+    if (decoded.cliente) {
+      const normCli = (r.cliente || '').trim().toUpperCase().replace(/\s+/g, ' ');
+      return normCli === decoded.cliente;
+    }
+    return true;
+  });
+}
+
+function normalizeExternalUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^www\./i.test(trimmed)) return `https://${trimmed}`;
+  return '';
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export type EnvioExportColumnKey =
+  | 'cliente'
+  | 'envio'
+  | 'fechaIngreso'
+  | 'remitoIngreso'
+  | 'marca'
+  | 'medida'
+  | 'serie'
+  | 'trabajoRealizar'
+  | 'nCotizacion'
+  | 'fit'
+  | 'fechaComprometida'
+  | 'fechaTT'
+  | 'controlEntrega'
+  | 'solped'
+  | 'remitoSalida'
+  | 'fechaRetiro'
+  | 'hess'
+  | 'precio'
+  | 'oc'
+  | 'linkOc'
+  | 'factura'
+  | 'fechaFactura'
+  | 'linkFactura'
+  | 'linkCotizacion'
+  | 'linkRemito'
+  | 'estado'
+  | 'condicion';
+
+export interface EnvioExportColumnDef {
+  key: EnvioExportColumnKey;
+  label: string;
+  width: number;
+  align?: 'left' | 'right' | 'center';
+  isLink?: boolean;
+  linkLabel?: string;
+  getExcelVal: (r: OtrRecord, isBaja: boolean) => string | number;
+  getTextVal: (r: OtrRecord, isBaja: boolean) => string;
+  getLink?: (r: OtrRecord) => string;
+}
+
+export const DEFAULT_ENVIO_EXPORT_KEYS: EnvioExportColumnKey[] = [
+  'marca',
+  'medida',
+  'serie',
+  'solped',
+  'hess',
+  'precio',
+  'oc',
+  'linkOc',
+  'condicion',
+];
+
+export const ENVIO_EXPORT_COLUMNS: EnvioExportColumnDef[] = [
+  { key: 'cliente', label: 'CLIENTE', width: 22, getExcelVal: r => r.cliente || '', getTextVal: r => r.cliente || '—' },
+  { key: 'envio', label: 'ENVÍO', width: 10, align: 'center', getExcelVal: r => r.envio || '', getTextVal: r => r.envio || '—' },
+  { key: 'fechaIngreso', label: 'FECHA INGRESO', width: 14, align: 'center', getExcelVal: r => formatDateDisplay(r.fechaIngreso), getTextVal: r => formatDateDisplay(r.fechaIngreso) },
+  { key: 'remitoIngreso', label: 'REMITO INGRESO', width: 15, getExcelVal: r => r.remitoIngreso || '', getTextVal: r => r.remitoIngreso || '—' },
+  { key: 'marca', label: 'MARCA', width: 24, getExcelVal: r => r.marca || '', getTextVal: r => r.marca || '—' },
+  { key: 'medida', label: 'MEDIDA', width: 16, getExcelVal: r => r.medida || '', getTextVal: r => r.medida || '—' },
+  {
+    key: 'serie',
+    label: 'SERIE',
+    width: 24,
+    getExcelVal: (r, baja) => (baja && r.serie ? `[BAJA] ${r.serie}` : r.serie || ''),
+    getTextVal: (r, baja) => (baja && r.serie ? `[BAJA] ${r.serie}` : r.serie || '—'),
+  },
+  { key: 'trabajoRealizar', label: 'TRABAJO A REALIZAR', width: 24, getExcelVal: r => r.trabajoRealizar || '', getTextVal: r => r.trabajoRealizar || '—' },
+  { key: 'nCotizacion', label: 'N° COTIZACIÓN', width: 15, getExcelVal: r => r.nCotizacion || '', getTextVal: r => r.nCotizacion || '—' },
+  { key: 'fit', label: 'FIT', width: 13, align: 'center', getExcelVal: r => formatDateDisplay(r.fit), getTextVal: r => formatDateDisplay(r.fit) },
+  { key: 'fechaComprometida', label: 'FECHA COMPROMETIDA', width: 16, align: 'center', getExcelVal: r => formatDateDisplay(r.fechaComprometida), getTextVal: r => formatDateDisplay(r.fechaComprometida) },
+  { key: 'fechaTT', label: 'FECHA TT', width: 13, align: 'center', getExcelVal: r => formatDateDisplay(r.fechaTT), getTextVal: r => formatDateDisplay(r.fechaTT) },
+  { key: 'controlEntrega', label: 'CONTROL ENTREGA', width: 16, getExcelVal: r => r.controlEntrega || '', getTextVal: r => r.controlEntrega || '—' },
+  { key: 'solped', label: 'SOLPED', width: 16, getExcelVal: r => r.solped || '', getTextVal: r => r.solped || '—' },
+  { key: 'remitoSalida', label: 'REMITO ENTREGA', width: 16, getExcelVal: r => r.remitoSalida || '', getTextVal: r => r.remitoSalida || '—' },
+  { key: 'fechaRetiro', label: 'FECHA RETIRO', width: 14, align: 'center', getExcelVal: r => formatDateDisplay(r.fechaRetiro), getTextVal: r => formatDateDisplay(r.fechaRetiro) },
+  { key: 'hess', label: 'HES', width: 14, getExcelVal: r => r.hess || '', getTextVal: r => r.hess || '—' },
+  {
+    key: 'precio',
+    label: 'PRECIO',
+    width: 16,
+    align: 'right',
+    getExcelVal: r => (r.precio ? r.precio : r.precioFormatted || 0),
+    getTextVal: r => (r.precio > 0 ? formatCurrency(r.precio) : r.precioFormatted || '$ 0.00'),
+  },
+  { key: 'oc', label: 'O. C.', width: 16, getExcelVal: r => r.oc || '', getTextVal: r => r.oc || '—' },
+  {
+    key: 'linkOc',
+    label: 'DESCARGAR OC',
+    width: 18,
+    align: 'center',
+    isLink: true,
+    linkLabel: 'Descargar OC',
+    getLink: r => normalizeExternalUrl(r.linkOc),
+    getExcelVal: r => {
+      const link = normalizeExternalUrl(r.linkOc);
+      return link ? 'Descargar OC' : r.linkOc?.trim() || '';
+    },
+    getTextVal: r => normalizeExternalUrl(r.linkOc) || r.linkOc?.trim() || '—',
+  },
+  { key: 'factura', label: 'FACTURA', width: 14, getExcelVal: r => r.factura || '', getTextVal: r => r.factura || '—' },
+  { key: 'fechaFactura', label: 'FECHA FACTURA', width: 14, align: 'center', getExcelVal: r => formatDateDisplay(r.fechaFactura), getTextVal: r => formatDateDisplay(r.fechaFactura) },
+  {
+    key: 'linkFactura',
+    label: 'DESCARGAR FACTURA',
+    width: 19,
+    align: 'center',
+    isLink: true,
+    linkLabel: 'Ver Factura',
+    getLink: r => normalizeExternalUrl(r.linkFactura),
+    getExcelVal: r => (normalizeExternalUrl(r.linkFactura) ? 'Ver Factura' : r.linkFactura?.trim() || ''),
+    getTextVal: r => normalizeExternalUrl(r.linkFactura) || r.linkFactura?.trim() || '—',
+  },
+  {
+    key: 'linkCotizacion',
+    label: 'VER COTIZACIÓN',
+    width: 18,
+    align: 'center',
+    isLink: true,
+    linkLabel: 'Ver Cotización',
+    getLink: r => normalizeExternalUrl(r.linkCotizacion),
+    getExcelVal: r => (normalizeExternalUrl(r.linkCotizacion) ? 'Ver Cotización' : r.linkCotizacion?.trim() || ''),
+    getTextVal: r => normalizeExternalUrl(r.linkCotizacion) || r.linkCotizacion?.trim() || '—',
+  },
+  {
+    key: 'linkRemito',
+    label: 'VER REMITO',
+    width: 16,
+    align: 'center',
+    isLink: true,
+    linkLabel: 'Ver Remito',
+    getLink: r => normalizeExternalUrl(r.linkRemito),
+    getExcelVal: r => (normalizeExternalUrl(r.linkRemito) ? 'Ver Remito' : r.linkRemito?.trim() || ''),
+    getTextVal: r => normalizeExternalUrl(r.linkRemito) || r.linkRemito?.trim() || '—',
+  },
+  { key: 'estado', label: 'ESTADO', width: 14, align: 'center', getExcelVal: r => r.estado || '', getTextVal: r => r.estado || '—' },
+  {
+    key: 'condicion',
+    label: 'CONDICIÓN',
+    width: 22,
+    align: 'center',
+    getExcelVal: (r, baja) => (baja ? '⚠️ DADA DE BAJA' : r.estado || 'ACTIVO'),
+    getTextVal: (r, baja) => (baja ? 'DADA DE BAJA' : r.estado || 'ACTIVO'),
+  },
+];
+
+function resolveExportColumns(selectedKeys?: EnvioExportColumnKey[]): EnvioExportColumnDef[] {
+  const keys = selectedKeys && selectedKeys.length > 0 ? selectedKeys : DEFAULT_ENVIO_EXPORT_KEYS;
+  const colMap = new Map(ENVIO_EXPORT_COLUMNS.map(c => [c.key, c]));
+  const resolved = keys.map(k => colMap.get(k)).filter((c): c is EnvioExportColumnDef => Boolean(c));
+  return resolved.length > 0 ? resolved : DEFAULT_ENVIO_EXPORT_KEYS.map(k => colMap.get(k)!);
+}
+
 /**
  * Exporta un envío seleccionado a formato Excel (.xlsx)
- * con las 7 columnas exactas: MARCA, MEDIDA, SERIE, SOLPED, HES, PRECIO, O. C.
- * Resiliente a columna ENVIO vacía y a conjuntos de datos vacíos.
+ * Descarga TODAS las filas (incluyendo dadas de baja) remarcando explícitamente las unidades BAJA
+ * con las columnas configuradas por el usuario e hipervínculos clickeables.
  */
-export function exportEnvioToExcel(records: OtrRecord[], envioLote: string, customFilename?: string): boolean {
-  const safeRecords = Array.isArray(records) ? records : [];
-  const isAll = !envioLote || envioLote === 'ALL' || envioLote === 'TODOS';
-  const isSinLote = envioLote === '__SIN_LOTE__' || envioLote === 'SIN_LOTE' || envioLote === 'VACIO';
+export function exportEnvioToExcel(
+  records: OtrRecord[],
+  envioSelection: EnvioSelection,
+  customFilename?: string,
+  selectedColumnKeys?: EnvioExportColumnKey[]
+): boolean {
+  const decoded = decodeEnvioSelection(envioSelection);
+  const filtered = filterEnvioRecords(records, envioSelection);
+  const colsDef = resolveExportColumns(selectedColumnKeys);
+  const headers = colsDef.map(c => c.label);
 
-  const filtered = safeRecords.filter(r => {
-    if (!r) return false;
-    if (isAll) return true;
-    const rawVal = (r.envio || '').trim();
-    if (isSinLote) {
-      return !rawVal || rawVal === '—' || rawVal === '-';
+  const bajaRecords = filtered.filter(isRecordBaja);
+  const activeRecords = filtered.filter(r => !isRecordBaja(r));
+  const totalActiveAmount = activeRecords.reduce((acc, r) => acc + (r.precio || 0), 0);
+  const totalBajaAmount = bajaRecords.reduce((acc, r) => acc + (r.precio || 0), 0);
+  const totalGeneralAmount = totalActiveAmount + totalBajaAmount;
+
+  const makeEmptyRow = (): Record<string, string | number> => {
+    const obj: Record<string, string | number> = {};
+    headers.forEach(h => {
+      obj[h] = '';
+    });
+    return obj;
+  };
+
+  const makeSummaryRow = (labelText: string, countText: string, amount: number, condText: string): Record<string, string | number> => {
+    const obj = makeEmptyRow();
+    obj[headers[0]] = labelText;
+    if (headers[1]) obj[headers[1]] = countText;
+    if (colsDef.some(c => c.key === 'precio')) {
+      obj['PRECIO'] = Number(amount.toFixed(2));
+    } else if (headers[2]) {
+      obj[headers[2]] = Number(amount.toFixed(2));
     }
-    return rawVal.toUpperCase() === envioLote.trim().toUpperCase();
-  });
+    if (colsDef.some(c => c.key === 'condicion')) {
+      obj['CONDICIÓN'] = condText;
+    }
+    return obj;
+  };
 
-  const columns = ['MARCA', 'MEDIDA', 'SERIE', 'SOLPED', 'HES', 'PRECIO', 'O. C.'];
+  const exportRows: Record<string, string | number>[] = filtered.length > 0
+    ? [
+        ...filtered.map(r => {
+          const baja = isRecordBaja(r);
+          const rowObj: Record<string, string | number> = {};
+          colsDef.forEach(col => {
+            rowObj[col.label] = col.getExcelVal(r, baja);
+          });
+          return rowObj;
+        }),
+        makeEmptyRow(),
+        makeSummaryRow('RESUMEN ACTIVOS', `${activeRecords.length} unid.`, totalActiveAmount, 'FACTURABLE / ACTIVO'),
+        makeSummaryRow('RESUMEN DADAS DE BAJA', `${bajaRecords.length} unid.`, totalBajaAmount, '⚠️ REMARCADAS COMO BAJA'),
+        makeSummaryRow('TOTAL GENERAL (TODAS)', `${filtered.length} unid.`, totalGeneralAmount, ''),
+      ]
+    : [makeEmptyRow()];
 
-  // Map rows - ensure headers are always emitted even if 0 rows match
-  const exportRows = filtered.length > 0
-    ? filtered.map(r => ({
-        'MARCA': r.marca || '',
-        'MEDIDA': r.medida || '',
-        'SERIE': r.serie || '',
-        'SOLPED': r.solped || '',
-        'HES': r.hess || '',
-        'PRECIO': r.precio ? r.precio : (r.precioFormatted || 0),
-        'O. C.': r.oc || '',
-      }))
-    : [{
-        'MARCA': '',
-        'MEDIDA': '',
-        'SERIE': '',
-        'SOLPED': '',
-        'HES': '',
-        'PRECIO': '',
-        'O. C.': '',
-      }];
+  const worksheet = XLSX.utils.json_to_sheet(exportRows, { header: headers });
 
-  const worksheet = XLSX.utils.json_to_sheet(exportRows, { header: columns });
+  // Attach clickable Excel hyperlinks dynamically for any active link column
+  if (filtered.length > 0) {
+    colsDef.forEach((col, colIdx) => {
+      if (!col.isLink || !col.getLink) return;
+      filtered.forEach((r, rowIdx) => {
+        const targetUrl = col.getLink!(r);
+        if (targetUrl) {
+          const cellAddress = XLSX.utils.encode_cell({ r: rowIdx + 1, c: colIdx });
+          if (worksheet[cellAddress]) {
+            worksheet[cellAddress].l = {
+              Target: targetUrl,
+              Tooltip: `${col.linkLabel || col.label} (${r.oc || r.serie || ''})`,
+            };
+          }
+        }
+      });
+    });
+  }
 
-  // Column widths for professional rendering
-  worksheet['!cols'] = [
-    { wch: 18 }, // MARCA
-    { wch: 16 }, // MEDIDA
-    { wch: 18 }, // SERIE
-    { wch: 16 }, // SOLPED
-    { wch: 14 }, // HES
-    { wch: 16 }, // PRECIO
-    { wch: 16 }, // O. C.
-  ];
+  worksheet['!cols'] = colsDef.map(c => ({ wch: c.width }));
 
   const workbook = XLSX.utils.book_new();
   let cleanSheetName = 'Envios';
-  if (isAll) cleanSheetName = 'Todos_Envios';
-  else if (isSinLote) cleanSheetName = 'Sin_Lote';
-  else cleanSheetName = `Envio_${envioLote.replace(/[^A-Za-z0-9]/g, '_')}`;
+  if (decoded.isAll) {
+    cleanSheetName = 'Todos_Envios';
+  } else {
+    const envioTag = decoded.envio.replace(/[^A-Za-z0-9]/g, '_');
+    const cliTag = decoded.cliente ? `${decoded.cliente.replace(/[^A-Za-z0-9]/g, '_').slice(0, 10)}_` : '';
+    cleanSheetName = `${cliTag}${envioTag}`;
+  }
 
   XLSX.utils.book_append_sheet(workbook, worksheet, cleanSheetName.substring(0, 31));
 
   const dateStr = new Date().toISOString().slice(0, 10);
   let safeFileName = customFilename;
   if (!safeFileName) {
-    if (isAll) {
+    if (decoded.isAll) {
       safeFileName = `Bailac_Envios_Consolidado_${dateStr}.xlsx`;
-    } else if (isSinLote) {
-      safeFileName = `Bailac_Envios_SinLote_${dateStr}.xlsx`;
     } else {
-      const cleanTag = envioLote.replace(/[^A-Za-z0-9_-]/g, '_');
-      safeFileName = `Bailac_Envio_${cleanTag}_${dateStr}.xlsx`;
+      const cleanCli = decoded.cliente ? `${decoded.cliente.replace(/[^A-Za-z0-9_-]/g, '_')}_` : '';
+      const cleanTag = decoded.envio.replace(/[^A-Za-z0-9_-]/g, '_');
+      safeFileName = `Bailac_${cleanCli}${cleanTag}_${dateStr}.xlsx`;
     }
   }
 
@@ -956,6 +1690,201 @@ export function exportEnvioToExcel(records: OtrRecord[], envioLote: string, cust
       throw writeErr;
     }
   }
+}
+
+export interface EnvioOutlookEmailPayload {
+  subject: string;
+  htmlClipboard: string;
+  plainClipboard: string;
+  mailtoUrl: string;
+  count: number;
+  bajaCount: number;
+  totalFormatted: string;
+}
+
+/**
+ * Genera el paquete listo para Outlook de escritorio con las columnas elegidas:
+ * - Tabla HTML estilizada compatible al pegar en Outlook (con links y filas BAJA remarcadas)
+ * - Texto plano tabular de respaldo
+ * - Enlace mailto: con asunto y mensaje de solicitud de facturación
+ */
+export function buildEnvioOutlookEmail(
+  records: OtrRecord[],
+  envioSelection: EnvioSelection,
+  selectedColumnKeys?: EnvioExportColumnKey[]
+): EnvioOutlookEmailPayload {
+  const decoded = decodeEnvioSelection(envioSelection);
+  const filtered = filterEnvioRecords(records, envioSelection);
+  const colsDef = resolveExportColumns(selectedColumnKeys);
+
+  const loteLabel = decoded.isAll
+    ? 'Envíos Consolidados'
+    : `Envío ${decoded.envio}`;
+
+  const clientesUnicos = Array.from(new Set(filtered.map(r => r.cliente).filter(Boolean)));
+  const clienteTag = decoded.cliente
+    ? ` - ${decoded.cliente}`
+    : clientesUnicos.length === 1
+    ? ` - ${clientesUnicos[0]}`
+    : '';
+
+  const bajaRecords = filtered.filter(isRecordBaja);
+  const activeRecords = filtered.filter(r => !isRecordBaja(r));
+  const totalActiveAmount = activeRecords.reduce((acc, r) => acc + (r.precio || 0), 0);
+  const totalAmount = filtered.reduce((acc, r) => acc + (r.precio || 0), 0);
+  const totalFormatted = formatCurrency(totalAmount);
+  const totalActiveFormatted = formatCurrency(totalActiveAmount);
+
+  const subject = `Información para Facturación - ${loteLabel}${clienteTag} (${filtered.length} unid.)`;
+
+  const bajaSummaryNote = bajaRecords.length > 0 ? ` (${bajaRecords.length} dadas de BAJA remarcadas)` : '';
+  const introText = `Estimados,\n\nCompartimos la información correspondiente al ${loteLabel}${clienteTag} (${filtered.length} neumáticos${bajaSummaryNote} · Total Activos: ${totalActiveFormatted}) para realizar la facturación:\n`;
+  const outroText = `\nQuedamos a disposición ante cualquier consulta.\nSaludos cordiales,\nBailac Argentina SRL`;
+
+  const headerCellsHtml = colsDef
+    .map(
+      col =>
+        `<th style="border:1px solid #334155;padding:8px 10px;font-family:Calibri,Arial,sans-serif;font-size:11px;text-align:${col.align || 'left'};text-transform:uppercase;">${escapeHtml(col.label)}</th>`
+    )
+    .join('');
+
+  const rowsHtml = filtered
+    .map((r, idx) => {
+      const baja = isRecordBaja(r);
+      const bg = baja ? '#FEE2E2' : idx % 2 === 0 ? '#FFFFFF' : '#F8FAFC';
+      const textColor = baja ? '#991B1B' : '#0F172A';
+      const borderColor = baja ? '#FCA5A5' : '#CBD5E1';
+
+      const cells = colsDef
+        .map(col => {
+          if (col.isLink && col.getLink) {
+            const url = col.getLink(r);
+            const inner = url
+              ? `<a href="${escapeHtml(url)}" style="color:#0284C7;font-weight:bold;text-decoration:underline;">${escapeHtml(col.linkLabel || col.label)}</a>`
+              : '<span style="color:#94A3B8;">—</span>';
+            return `<td style="border:1px solid ${borderColor};padding:6px 10px;font-family:Calibri,Arial,sans-serif;font-size:12px;text-align:center;">${inner}</td>`;
+          }
+          if (col.key === 'condicion') {
+            const condCell = baja
+              ? '<span style="background-color:#DC2626;color:#FFFFFF;font-weight:bold;padding:2px 6px;border-radius:4px;font-size:10px;">DADA DE BAJA</span>'
+              : `<span style="color:#334155;">${escapeHtml(r.estado || 'ACTIVO')}</span>`;
+            return `<td style="border:1px solid ${borderColor};padding:6px 10px;font-family:Calibri,Arial,sans-serif;font-size:11px;text-align:center;">${condCell}</td>`;
+          }
+          const font = col.key === 'serie' ? 'Consolas,Calibri,monospace' : 'Calibri,Arial,sans-serif';
+          const weight = col.key === 'serie' || col.key === 'precio' || baja ? 'bold' : 'normal';
+          const txt = col.getTextVal(r, baja);
+          return `<td style="border:1px solid ${borderColor};padding:6px 10px;font-family:${font};font-size:12px;font-weight:${weight};text-align:${col.align || 'left'};color:${textColor};">${escapeHtml(txt)}</td>`;
+        })
+        .join('');
+
+      return `<tr style="background-color:${bg};">${cells}</tr>`;
+    })
+    .join('');
+
+  const htmlClipboard = `
+    <div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#1E293B;">
+      <p style="margin:0 0 10px 0;">Estimados,</p>
+      <p style="margin:0 0 14px 0;">
+        Compartimos la información correspondiente al <strong>${escapeHtml(loteLabel)}${escapeHtml(clienteTag)}</strong>
+        (<strong>${filtered.length}</strong> neumáticos${bajaRecords.length > 0 ? ` · <span style="color:#DC2626;font-weight:bold;">${bajaRecords.length} dada(s) de BAJA remarcadas</span>` : ''}) para realizar la facturación:
+      </p>
+      <table cellpadding="0" cellspacing="0" border="1" style="border-collapse:collapse;border:1px solid #94A3B8;width:100%;max-width:1100px;">
+        <thead>
+          <tr style="background-color:#0F172A;color:#FFFFFF;">
+            ${headerCellsHtml}
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+        </tbody>
+        <tfoot>
+          <tr style="background-color:#F1F5F9;font-weight:bold;">
+            <td colspan="${colsDef.length}" style="border:1px solid #CBD5E1;padding:7px 10px;font-family:Calibri,Arial,sans-serif;font-size:12px;color:#0F172A;">
+              TOTAL ACTIVOS (${activeRecords.length} unid.): <span style="color:#059669;">${escapeHtml(totalActiveFormatted)}</span>
+              ${bajaRecords.length > 0 ? ` &nbsp;|&nbsp; <span style="color:#DC2626;">Dadas de Baja (${bajaRecords.length} unid.)</span> &nbsp;|&nbsp; Total General: ${escapeHtml(totalFormatted)}` : ''}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+      <p style="margin:14px 0 0 0;">Quedamos a disposición ante cualquier consulta.<br/>Saludos cordiales,<br/><strong>Bailac Argentina SRL</strong></p>
+    </div>
+  `.trim();
+
+  const tsvHeader = colsDef.map(c => c.label).join('\t');
+  const tsvRows = filtered.map(r => {
+    const baja = isRecordBaja(r);
+    return colsDef.map(c => c.getTextVal(r, baja)).join('\t');
+  });
+  const plainClipboard = `${introText}\n${tsvHeader}\n${tsvRows.join('\n')}\n\nTOTAL ACTIVOS: ${totalActiveFormatted} | TOTAL GENERAL: ${totalFormatted}${outroText}`;
+
+  const mailtoBody = `${introText}\n[Presione Ctrl + V aquí para pegar la tabla completa con formato, filas dadas de baja remarcadas y enlaces]${outroText}`;
+  const mailtoUrl = `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(mailtoBody)}`;
+
+  return {
+    subject,
+    htmlClipboard,
+    plainClipboard,
+    mailtoUrl,
+    count: filtered.length,
+    bajaCount: bajaRecords.length,
+    totalFormatted,
+  };
+}
+
+/**
+ * Copia una tabla HTML enriquecida (+ texto plano de respaldo) al portapapeles
+ * para poder pegarla directamente en Outlook de escritorio manteniendo bordes, colores y links.
+ */
+export async function copyRichHtmlToClipboard(html: string, plainText: string): Promise<boolean> {
+  // 1. Intentar API moderna ClipboardItem (si está habilitada)
+  try {
+    if (navigator.clipboard && typeof window.ClipboardItem !== 'undefined') {
+      const item = new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([plainText], { type: 'text/plain' }),
+      });
+      await navigator.clipboard.write([item]);
+      return true;
+    }
+  } catch {
+    // Continuar al fallback DOM selection (muy confiable en iframes)
+  }
+
+  // 2. Fallback confiable mediante selección DOM temporal (soporta HTML enriquecido en Chrome/Edge/Outlook)
+  try {
+    const container = document.createElement('div');
+    container.innerHTML = html;
+    container.style.position = 'fixed';
+    container.style.left = '-9999px';
+    container.style.top = '0';
+    container.style.opacity = '0';
+    container.setAttribute('contenteditable', 'true');
+    document.body.appendChild(container);
+
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(container);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+
+    const ok = document.execCommand('copy');
+    selection?.removeAllRanges();
+    document.body.removeChild(container);
+    if (ok) return true;
+  } catch {
+    // Fallback a texto plano
+  }
+
+  // 3. Último recurso: copiar texto plano
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(plainText);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 // Export data to CSV (legacy fallback)

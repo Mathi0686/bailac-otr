@@ -21,11 +21,11 @@ import {
   AlertTriangle,
   Layers,
   Filter,
-  Download,
   Search,
   Eye,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   TrendingUp,
   PlusCircle,
   Calendar,
@@ -33,7 +33,15 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 import { OtrRecord, FilterState } from '../types';
-import { calculateOperationsKPIs, filterRecords, exportToCsv, formatDateDisplay, parseDate } from '../services/dataService';
+import {
+  calculateOperationsKPIs,
+  filterRecords,
+  compareDateValues,
+  parseFechaSegura,
+  formatCurrency,
+  MANUAL_EDIT_ENABLED,
+} from '../services/dataService';
+import { DateValueBadge } from './DateBadge';
 import { ExportEnvioModal } from './ExportEnvioModal';
 
 ChartJS.register(
@@ -57,6 +65,7 @@ interface OperationsViewProps {
   onSelectRecord: (record: OtrRecord) => void;
   onOpenCreateRecord: () => void;
   tvMode: boolean;
+  manualEditEnabled?: boolean;
 }
 
 export const OperationsView: React.FC<OperationsViewProps> = ({
@@ -64,6 +73,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
   onSelectRecord,
   onOpenCreateRecord,
   tvMode,
+  manualEditEnabled = MANUAL_EDIT_ENABLED,
 }) => {
   // Current calendar year (e.g. 2026)
   const currentCalendarYear = useMemo(() => new Date().getFullYear().toString(), []);
@@ -94,15 +104,85 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
   }, [periodosList, defaultYear, selectedYears.length]);
 
   const [clienteFilter, setClienteFilter] = useState('ALL');
+  const [tableClientTab, setTableClientTab] = useState<string>('ALL');
   const [marcaFilter, setMarcaFilter] = useState('ALL');
   const [estadoFilter, setEstadoFilter] = useState('ALL');
   const [trabajoFilter, setTrabajoFilter] = useState('ALL');
   const [tableSearchTerm, setTableSearchTerm] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = tvMode ? 10 : 15;
+  const pageSize = tvMode ? 12 : 30;
   const [isExportEnvioOpen, setIsExportEnvioOpen] = useState(false);
   const [showEnProcesoTooltip, setShowEnProcesoTooltip] = useState(false);
   const enProcesoTooltipTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const [showFiltersPanel, setShowFiltersPanel] = useState(false);
+  const [showYearPopover, setShowYearPopover] = useState(false);
+  const yearPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  type TableSortField =
+    | 'envio'
+    | 'cliente'
+    | 'fechaIngreso'
+    | 'remitoIngreso'
+    | 'marca'
+    | 'medida'
+    | 'serie'
+    | 'trabajoRealizar'
+    | 'nCotizacion'
+    | 'fit'
+    | 'fechaComprometida'
+    | 'fechaTT'
+    | 'controlEntrega'
+    | 'solped'
+    | 'remitoSalida'
+    | 'fechaRetiro'
+    | 'precio'
+    | 'oc'
+    | 'factura'
+    | 'fechaFactura'
+    | 'hess'
+    | 'estado';
+
+  const [sortField, setSortField] = useState<TableSortField>('fechaIngreso');
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
+
+  // Refs y estado para scroll horizontal mejorado (barra superior sincronizada + drag-to-pan + botones)
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const topScrollRef = useRef<HTMLDivElement | null>(null);
+  const isSyncingScrollRef = useRef(false);
+  const dragScrollStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startScrollLeft: number;
+    didDrag: boolean;
+  }>({ active: false, startX: 0, startScrollLeft: 0, didDrag: false });
+  const suppressNextRowClickRef = useRef(false);
+  const [tableScrollWidth, setTableScrollWidth] = useState(0);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+
+  // Sincronizar pestaña de tabla si se cambia el filtro global de cliente
+  useEffect(() => {
+    setTableClientTab(clienteFilter);
+  }, [clienteFilter]);
+
+  // Cerrar popover de años al hacer clic fuera o presionar Escape
+  useEffect(() => {
+    if (!showYearPopover) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (yearPopoverRef.current && !yearPopoverRef.current.contains(e.target as Node)) {
+        setShowYearPopover(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowYearPopover(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showYearPopover]);
 
   const handleEnProcesoMouseEnter = () => {
     if (enProcesoTooltipTimeoutRef.current) {
@@ -166,10 +246,10 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
     return filteredRecords.filter((r) => r.estado === 'PLANTA');
   }, [filteredRecords]);
 
-  // Reset page when filter changes
+  // Reset page when filter or client tab changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [clienteFilter, marcaFilter, estadoFilter, trabajoFilter, selectedYears, tableSearchTerm]);
+  }, [clienteFilter, tableClientTab, marcaFilter, estadoFilter, trabajoFilter, selectedYears, tableSearchTerm]);
 
   // Chart Canvas Refs (Rediseño TV de Planta)
   const chartEvolucionMensualRef = useRef<HTMLCanvasElement | null>(null);
@@ -189,7 +269,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
     'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
   ];
 
-  // Helper to get month index (0 to 11) from record
+  // Helper to get month index (0 to 11) from record safely ignoring date text tokens
   const getRecordMonthIndex = (r: OtrRecord): number | null => {
     if (r.periodoMonth) {
       const parts = r.periodoMonth.split('-');
@@ -198,12 +278,10 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         if (!isNaN(m) && m >= 0 && m <= 11) return m;
       }
     }
-    const dStr = r.fechaIngreso || r.fechaTT || r.fechaFactura;
-    if (dStr) {
-      const parts = dStr.includes('/') ? dStr.split('/') : dStr.split('-');
-      if (parts.length === 3) {
-        const m = parseInt(parts[1], 10) - 1;
-        if (!isNaN(m) && m >= 0 && m <= 11) return m;
+    for (const candidate of [r.fechaIngreso, r.fit, r.fechaTT, r.fechaFactura]) {
+      const parsed = parseFechaSegura(candidate);
+      if (parsed.tipo === 'fecha') {
+        return parsed.date.getMonth();
       }
     }
     return null;
@@ -337,7 +415,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
       else counts.ENTREGADO++;
     });
     return {
-      labels: ['En Planta (Proceso)', 'Entregados', 'Bajas Operacionales'],
+      labels: ['En Planta', 'Entregados', 'Bajas'],
       data: [counts.PLANTA, counts.ENTREGADO, counts.BAJA],
       colors: ['#F97316', '#0F766E', '#EF4444'],
       counts,
@@ -434,7 +512,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
       });
     }
 
-    // 2. Gráfico Inferior 1: Tiempos Promedio por Tipo de Trabajo (Horizontal Bar)
+    // 2. Gráfico Secundario 1: Tiempos Promedio por Tipo de Trabajo (Ultra-Compact Horizontal Bar)
     if (chartTiemposTrabajoRef.current) {
       chartTiemposTrabajoInstance.current?.destroy();
       chartTiemposTrabajoInstance.current = new ChartJS(chartTiemposTrabajoRef.current, {
@@ -446,8 +524,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
               label: 'Días Promedio',
               data: tiemposTrabajoChartData.data,
               backgroundColor: '#F97316',
-              borderRadius: 6,
-              barThickness: 18,
+              borderRadius: 3,
+              barThickness: 9,
             },
           ],
         },
@@ -466,19 +544,18 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           scales: {
             x: {
               grid: { color: '#f1f5f9' },
-              ticks: { font: { family: 'Plus Jakarta Sans', size: 10 } },
-              title: { display: true, text: 'Días de Proceso', font: { size: 10 } },
+              ticks: { maxTicksLimit: 4, font: { family: 'Plus Jakarta Sans', size: 9 } },
             },
             y: {
               grid: { display: false },
-              ticks: { font: { family: 'Plus Jakarta Sans', size: 11, weight: 'bold' } },
+              ticks: { font: { family: 'Plus Jakarta Sans', size: 9, weight: 'bold' } },
             },
           },
         },
       });
     }
 
-    // 3. Gráfico Inferior 2: Estado de Trabajos Activos (Doughnut)
+    // 3. Gráfico Secundario 2: Estado de Trabajos Activos (Ultra-Compact Doughnut)
     if (chartEstadoActivoRef.current) {
       chartEstadoActivoInstance.current?.destroy();
       chartEstadoActivoInstance.current = new ChartJS(chartEstadoActivoRef.current, {
@@ -489,7 +566,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             {
               data: estadoTrabajosActivosData.data,
               backgroundColor: estadoTrabajosActivosData.colors,
-              borderWidth: 2,
+              borderWidth: 1.5,
               borderColor: '#ffffff',
             },
           ],
@@ -497,14 +574,14 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         options: {
           responsive: true,
           maintainAspectRatio: false,
-          cutout: '68%',
+          cutout: '64%',
           plugins: {
             legend: {
-              position: 'bottom',
+              position: 'right',
               labels: {
-                boxWidth: 10,
-                padding: 10,
-                font: { family: 'Plus Jakarta Sans', size: 11 },
+                boxWidth: 7,
+                padding: 5,
+                font: { family: 'Plus Jakarta Sans', size: 9.5, weight: 'bold' },
               },
             },
             tooltip: {
@@ -517,7 +594,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
       });
     }
 
-    // 4. Gráfico Inferior 3: Unidades en Planta por Cliente / Faena (Horizontal Bar)
+    // 4. Gráfico Secundario 3: Unidades en Planta por Cliente / Faena (Ultra-Compact Horizontal Bar)
     if (chartUnidadesPlantaClienteRef.current) {
       chartUnidadesPlantaClienteInstance.current?.destroy();
       chartUnidadesPlantaClienteInstance.current = new ChartJS(chartUnidadesPlantaClienteRef.current, {
@@ -529,8 +606,8 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
               label: 'Unidades en Planta',
               data: unidadesPlantaPorClienteData.data,
               backgroundColor: '#0F172A',
-              borderRadius: 6,
-              barThickness: 16,
+              borderRadius: 3,
+              barThickness: 9,
             },
           ],
         },
@@ -550,12 +627,11 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
             x: {
               beginAtZero: true,
               grid: { color: '#f1f5f9' },
-              ticks: { precision: 0, font: { family: 'Plus Jakarta Sans', size: 10 } },
-              title: { display: true, text: 'Unidades en Taller', font: { size: 10 } },
+              ticks: { precision: 0, maxTicksLimit: 4, font: { family: 'Plus Jakarta Sans', size: 9 } },
             },
             y: {
               grid: { display: false },
-              ticks: { font: { family: 'Plus Jakarta Sans', size: 11, weight: 'bold' } },
+              ticks: { font: { family: 'Plus Jakarta Sans', size: 9, weight: 'bold' } },
             },
           },
         },
@@ -570,275 +646,646 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
     };
   }, [evolucionMensualData, tiemposTrabajoChartData, estadoTrabajosActivosData, unidadesPlantaPorClienteData]);
 
-  // Ordenar la tabla operativa de monitoreo por Fecha de Ingreso con los más recientes primero
-  const sortedMonitoringRecords = useMemo(() => {
-    return [...filteredRecords].sort((a, b) => {
-      const timeA = parseDate(a.fechaIngreso)?.getTime() ?? 0;
-      const timeB = parseDate(b.fechaIngreso)?.getTime() ?? 0;
-      if (timeB !== timeA) {
-        return timeB - timeA; // Descendente: más recientes primero
-      }
-      return (b.serie || b.id).localeCompare(a.serie || a.id);
+  // Pestañas por cliente estilo Excel (SOLO clientes con al menos 1 neumático activo en los filtros)
+  const tableClientTabs = useMemo(() => {
+    const priorityOrder = ['CERRO VANGUARDIA', 'VELADERO', 'NEUMATICOS PIOLI'];
+    const countMap = new Map<string, number>();
+
+    filteredRecords.forEach((r) => {
+      const cli = (r.cliente || '').trim();
+      if (!cli) return;
+      countMap.set(cli, (countMap.get(cli) || 0) + 1);
     });
+
+    const activeClients = Array.from(countMap.entries())
+      .filter(([, count]) => count > 0)
+      .map(([cliente]) => cliente)
+      .sort((a, b) => {
+        const ia = priorityOrder.indexOf(a.toUpperCase());
+        const ib = priorityOrder.indexOf(b.toUpperCase());
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return a.localeCompare(b);
+      });
+
+    return activeClients.map((cliente) => ({
+      cliente,
+      count: countMap.get(cliente) || 0,
+    }));
   }, [filteredRecords]);
 
-  // Pagination for high density table
+  // Si la pestaña seleccionada se queda sin registros tras cambiar filtros/año, volver a "Todos"
+  useEffect(() => {
+    if (
+      tableClientTab !== 'ALL' &&
+      !tableClientTabs.some((t) => t.cliente === tableClientTab)
+    ) {
+      setTableClientTab('ALL');
+    }
+  }, [tableClientTab, tableClientTabs]);
+
+  const activeTableClient = clienteFilter !== 'ALL' ? clienteFilter : tableClientTab;
+
+  const handleSelectTableClientTab = (tabValue: string) => {
+    if (clienteFilter !== 'ALL' && tabValue !== clienteFilter) {
+      setClienteFilter('ALL');
+    }
+    setTableClientTab(tabValue);
+    setCurrentPage(1);
+  };
+
+  const DATE_SORT_FIELDS = new Set<TableSortField>([
+    'fechaIngreso',
+    'fit',
+    'fechaComprometida',
+    'fechaTT',
+    'fechaRetiro',
+    'fechaFactura',
+  ]);
+
+  const SORT_FIELD_LABELS: Record<TableSortField, string> = {
+    envio: 'Envío',
+    cliente: 'Cliente',
+    fechaIngreso: 'Fecha Ingreso',
+    remitoIngreso: 'Remito Ingreso',
+    marca: 'Marca',
+    medida: 'Medida',
+    serie: 'Serie',
+    trabajoRealizar: 'Trabajo a Realizar',
+    nCotizacion: 'N° Cotización',
+    fit: 'FIT',
+    fechaComprometida: 'F. Comprometida',
+    fechaTT: 'Fecha TT',
+    controlEntrega: 'Control Entrega',
+    solped: 'SOLPED',
+    remitoSalida: 'Remito Entrega',
+    fechaRetiro: 'Fecha Retiro',
+    precio: 'Precio',
+    oc: 'O. C.',
+    factura: 'Factura',
+    fechaFactura: 'Fecha Factura',
+    hess: 'HES',
+    estado: 'Estado',
+  };
+
+  const handleSortColumn = (field: TableSortField) => {
+    if (sortField === field) {
+      setSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortField(field);
+      setSortDirection(DATE_SORT_FIELDS.has(field) || field === 'precio' ? 'desc' : 'asc');
+    }
+    setCurrentPage(1);
+  };
+
+  // Filtrar por pestaña de cliente activa y ordenar según la columna elegida (por defecto: Fecha Ingreso descendente)
+  const sortedMonitoringRecords = useMemo(() => {
+    const base =
+      activeTableClient === 'ALL'
+        ? filteredRecords
+        : filteredRecords.filter((r) => r.cliente === activeTableClient);
+
+    return [...base].sort((a, b) => {
+      if (DATE_SORT_FIELDS.has(sortField)) {
+        const cmp = compareDateValues((a as any)[sortField], (b as any)[sortField], sortDirection);
+        if (cmp !== 0) return cmp;
+      } else if (sortField === 'precio') {
+        const va = Number(a.precio) || 0;
+        const vb = Number(b.precio) || 0;
+        if (va !== vb) return sortDirection === 'desc' ? vb - va : va - vb;
+      } else {
+        const sa = String((a as any)[sortField] || '').trim();
+        const sb = String((b as any)[sortField] || '').trim();
+        if (!sa && sb) return 1;
+        if (sa && !sb) return -1;
+        if (sa || sb) {
+          const cmp = sa.localeCompare(sb, undefined, { numeric: true, sensitivity: 'base' });
+          if (cmp !== 0) return sortDirection === 'desc' ? -cmp : cmp;
+        }
+      }
+      // Desempate estable: más recientes primero por Fecha de Ingreso
+      const fallbackDate = compareDateValues(a.fechaIngreso, b.fechaIngreso, 'desc');
+      if (fallbackDate !== 0) return fallbackDate;
+      return (b.serie || b.id).localeCompare(a.serie || a.id);
+    });
+  }, [filteredRecords, activeTableClient, sortField, sortDirection]);
+
+  // Pagination for high density Excel-style table
   const totalPages = Math.max(1, Math.ceil(sortedMonitoringRecords.length / pageSize));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
   const paginatedRecords = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
+    const start = (safeCurrentPage - 1) * pageSize;
     return sortedMonitoringRecords.slice(start, start + pageSize);
-  }, [sortedMonitoringRecords, currentPage, pageSize]);
+  }, [sortedMonitoringRecords, safeCurrentPage, pageSize]);
+
+  const showClienteColumn = activeTableClient === 'ALL';
+  const showEnvioColumn = activeTableClient !== 'NEUMATICOS PIOLI';
+
+  // Actualizar estado y ancho del scroll horizontal sincronizado
+  const updateHorizontalScrollMetrics = () => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    setTableScrollWidth(el.scrollWidth);
+    setCanScrollLeft(el.scrollLeft > 4);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  };
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(updateHorizontalScrollMetrics);
+    window.addEventListener('resize', updateHorizontalScrollMetrics);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updateHorizontalScrollMetrics);
+    };
+  }, [paginatedRecords, showClienteColumn, showEnvioColumn, tvMode]);
+
+  const handleTableScroll = () => {
+    const tableEl = tableScrollRef.current;
+    const topEl = topScrollRef.current;
+    if (!tableEl) return;
+    updateHorizontalScrollMetrics();
+    if (topEl && !isSyncingScrollRef.current) {
+      isSyncingScrollRef.current = true;
+      topEl.scrollLeft = tableEl.scrollLeft;
+      requestAnimationFrame(() => {
+        isSyncingScrollRef.current = false;
+      });
+    }
+  };
+
+  const handleTopScrollbarScroll = () => {
+    const tableEl = tableScrollRef.current;
+    const topEl = topScrollRef.current;
+    if (!tableEl || !topEl || isSyncingScrollRef.current) return;
+    isSyncingScrollRef.current = true;
+    tableEl.scrollLeft = topEl.scrollLeft;
+    updateHorizontalScrollMetrics();
+    requestAnimationFrame(() => {
+      isSyncingScrollRef.current = false;
+    });
+  };
+
+  const scrollTableHorizontally = (deltaX: number) => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: deltaX, behavior: 'smooth' });
+  };
+
+  const handleTableMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('a, button, input, select, th')) return;
+    const el = tableScrollRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
+    dragScrollStateRef.current = {
+      active: true,
+      startX: e.clientX,
+      startScrollLeft: el.scrollLeft,
+      didDrag: false,
+    };
+  };
+
+  const handleTableMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const st = dragScrollStateRef.current;
+    const el = tableScrollRef.current;
+    if (!st.active || !el) return;
+    const dx = e.clientX - st.startX;
+    if (Math.abs(dx) > 6) {
+      st.didDrag = true;
+    }
+    if (st.didDrag) {
+      el.scrollLeft = st.startScrollLeft - dx;
+    }
+  };
+
+  const handleTableMouseUpOrLeave = () => {
+    if (dragScrollStateRef.current.didDrag) {
+      suppressNextRowClickRef.current = true;
+      setTimeout(() => {
+        suppressNextRowClickRef.current = false;
+      }, 60);
+    }
+    dragScrollStateRef.current.active = false;
+    dragScrollStateRef.current.didDrag = false;
+  };
+
+  const activeSecondaryFilterCount =
+    (clienteFilter !== 'ALL' ? 1 : 0) +
+    (marcaFilter !== 'ALL' ? 1 : 0) +
+    (estadoFilter !== 'ALL' ? 1 : 0) +
+    (trabajoFilter !== 'ALL' ? 1 : 0);
+
+  const hasNonDefaultFilters =
+    selectedYears.length !== 1 ||
+    selectedYears[0] !== defaultYear ||
+    activeSecondaryFilterCount > 0 ||
+    Boolean(tableSearchTerm);
+
+  const selectedYearsSummary = useMemo(() => {
+    const sorted = [...selectedYears].sort().reverse();
+    if (sorted.length === 0) return defaultYear;
+    if (sorted.length === 1) {
+      return sorted[0] === currentCalendarYear ? `${sorted[0]} (Actual)` : sorted[0];
+    }
+    if (periodosList.length > 0 && sorted.length === periodosList.length) {
+      return `Todos (${sorted.length})`;
+    }
+    if (sorted.length <= 2) {
+      return sorted.join(', ');
+    }
+    return `${sorted.length} años (${sorted[0]}…)`;
+  }, [selectedYears, defaultYear, currentCalendarYear, periodosList.length]);
+
+  const resetAllOperationalFilters = () => {
+    setSelectedYears([defaultYear]);
+    setClienteFilter('ALL');
+    setMarcaFilter('ALL');
+    setEstadoFilter('ALL');
+    setTrabajoFilter('ALL');
+    setTableSearchTerm('');
+  };
 
   return (
-    <div className={`space-y-6 ${tvMode ? 'tv-active' : ''}`}>
-      {/* Filters Bar with Year Filter (Hidden in TV Mode for clean TV presentation) */}
+    <div className={`space-y-4 ${tvMode ? 'tv-active' : ''}`}>
+      {/* Barra Compacta de Filtros con Selector de Años Popover y Panel Colapsable */}
       {!tvMode && (
-        <div className="p-4 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[280px]">
-            <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5 uppercase tracking-wider shrink-0 mr-1">
-              <Filter className="w-3.5 h-3.5 text-orange-500" />
-              <span>Filtros Operativos:</span>
-            </span>
+        <div className="px-3.5 py-2.5 bg-white rounded-xl border border-slate-200 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              {/* Selector Compacto de Años (Popover) */}
+              <div ref={yearPopoverRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setShowYearPopover((prev) => !prev)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                    showYearPopover
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                  }`}
+                  title="Seleccionar uno o varios años"
+                >
+                  <Calendar className={`w-3.5 h-3.5 ${showYearPopover ? 'text-orange-400' : 'text-orange-500'}`} />
+                  <span className={showYearPopover ? 'text-slate-300' : 'text-slate-500'}>Año:</span>
+                  <span className="font-mono font-bold">{selectedYearsSummary}</span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showYearPopover ? 'rotate-180' : ''}`} />
+                </button>
 
-            {/* Filtro de Años (Sin opción "Todos", Año Actual por defecto) */}
-            <div className="flex items-center gap-1.5 flex-wrap p-1 bg-slate-50 border border-slate-200 rounded-lg">
-              <span className="text-[10px] font-bold text-slate-500 uppercase px-1.5">Año:</span>
-              {periodosList.map((p) => {
-                const isSelected = selectedYears.includes(p);
-                const isCurrent = p === currentCalendarYear;
-                return (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => {
-                      setSelectedYears((prev) => {
-                        if (prev.includes(p)) {
-                          // Prevent unselecting all (keep at least one year active)
-                          const next = prev.filter((y) => y !== p);
-                          return next.length > 0 ? next : [p];
-                        } else {
-                          return [...prev, p];
-                        }
-                      });
-                    }}
-                    className={`px-2.5 py-1 text-xs font-bold font-mono rounded-md transition-all flex items-center gap-1.5 ${
-                      isSelected
-                        ? 'bg-slate-900 text-white shadow-xs ring-1 ring-orange-500'
-                        : 'text-slate-700 bg-white hover:bg-slate-100 border border-slate-200/80'
-                    }`}
-                    title={`Filtrar por año ${p}${isCurrent ? ' (Año Actual)' : ''}`}
-                  >
-                    <span>{p}</span>
-                    {isCurrent && (
-                      <span
-                        className={`text-[9px] px-1.5 py-0.2 rounded font-semibold ${
-                          isSelected ? 'bg-orange-500/30 text-orange-300' : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        Actual
+                {showYearPopover && (
+                  <div className="absolute left-0 top-full mt-1.5 w-72 p-3 bg-white rounded-xl border border-slate-200 shadow-xl z-40">
+                    <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-100">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                        Períodos ({periodosList.length})
                       </span>
-                    )}
-                    {isSelected && <span className="text-orange-400 font-bold">✓</span>}
-                  </button>
-                );
-              })}
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedYears([defaultYear])}
+                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-orange-50 text-orange-700 hover:bg-orange-100"
+                        >
+                          Actual
+                        </button>
+                        {periodosList.length >= 3 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedYears(periodosList.slice(0, 3))}
+                            className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 hover:bg-slate-200"
+                          >
+                            Últ. 3
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedYears([...periodosList])}
+                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 hover:bg-slate-200"
+                        >
+                          Todos
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1.5 max-h-52 overflow-y-auto">
+                      {periodosList.map((p) => {
+                        const isSelected = selectedYears.includes(p);
+                        const isCurrent = p === currentCalendarYear;
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            onClick={() => {
+                              setSelectedYears((prev) => {
+                                if (prev.includes(p)) {
+                                  const next = prev.filter((y) => y !== p);
+                                  return next.length > 0 ? next : [p];
+                                }
+                                return [...prev, p];
+                              });
+                            }}
+                            className={`px-2 py-1.5 text-xs font-mono font-bold rounded-lg border transition-all text-center ${
+                              isSelected
+                                ? 'bg-slate-900 text-white border-orange-500 shadow-2xs'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                            title={isCurrent ? `${p} (Año Actual)` : p}
+                          >
+                            {p}
+                            {isCurrent ? '*' : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Botón Colapsable para Filtros Secundarios */}
+              <button
+                type="button"
+                onClick={() => setShowFiltersPanel((prev) => !prev)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                  showFiltersPanel || activeSecondaryFilterCount > 0
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                }`}
+              >
+                <Filter className={`w-3.5 h-3.5 ${showFiltersPanel || activeSecondaryFilterCount > 0 ? 'text-orange-400' : 'text-slate-500'}`} />
+                <span>Filtros</span>
+                {activeSecondaryFilterCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-orange-500 text-white font-mono text-[10px] font-bold">
+                    {activeSecondaryFilterCount}
+                  </span>
+                )}
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showFiltersPanel ? 'rotate-180' : ''}`} />
+              </button>
+
+              {/* Resumen discreto de filtros activos cuando el panel está colapsado */}
+              {!showFiltersPanel && activeSecondaryFilterCount > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {clienteFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setClienteFilter('ALL')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-50 text-orange-800 border border-orange-200 text-[11px] font-semibold hover:bg-orange-100"
+                      title="Quitar filtro de cliente"
+                    >
+                      <span>{clienteFilter}</span>
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                  {marcaFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setMarcaFilter('ALL')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold hover:bg-slate-200"
+                      title="Quitar filtro de marca"
+                    >
+                      <span>{marcaFilter}</span>
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                  {estadoFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setEstadoFilter('ALL')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold hover:bg-slate-200"
+                      title="Quitar filtro de estado"
+                    >
+                      <span>{estadoFilter}</span>
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                  {trabajoFilter !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setTrabajoFilter('ALL')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold hover:bg-slate-200"
+                      title="Quitar filtro de trabajo"
+                    >
+                      <span>{trabajoFilter}</span>
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* Cliente Dropdown */}
-            <select
-              value={clienteFilter}
-              onChange={(e) => setClienteFilter(e.target.value)}
-              className="text-xs font-semibold px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
-            >
-              <option value="ALL">Todos los Clientes ({clientesList.length})</option>
-              {clientesList.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
+            {/* Acciones derechas */}
+            <div className="flex items-center gap-2 shrink-0">
+              {hasNonDefaultFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllOperationalFilters}
+                  className="text-xs font-semibold text-slate-500 hover:text-slate-900 px-2 py-1"
+                >
+                  Restablecer
+                </button>
+              )}
 
-            {/* Marca Dropdown */}
-            <select
-              value={marcaFilter}
-              onChange={(e) => setMarcaFilter(e.target.value)}
-              className="text-xs font-semibold px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
-            >
-              <option value="ALL">Todas las Marcas ({marcasList.length})</option>
-              {marcasList.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
+              {manualEditEnabled && (
+                <button
+                  type="button"
+                  onClick={onOpenCreateRecord}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-orange-600 hover:bg-orange-500 rounded-lg shadow-sm transition-all whitespace-nowrap"
+                  title="Registrar un nuevo neumático en la base"
+                >
+                  <PlusCircle className="w-3.5 h-3.5" />
+                  <span>+ Nuevo Registro</span>
+                </button>
+              )}
 
-            {/* Estado Dropdown */}
-            <select
-              value={estadoFilter}
-              onChange={(e) => setEstadoFilter(e.target.value)}
-              className="text-xs font-semibold px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
-            >
-              <option value="ALL">Todos los Estados</option>
-              <option value="PLANTA">EN PLANTA (Proceso)</option>
-              <option value="ENTREGADO">ENTREGADO</option>
-              <option value="BAJA">BAJA</option>
-            </select>
-
-            {/* Trabajo Dropdown */}
-            <select
-              value={trabajoFilter}
-              onChange={(e) => setTrabajoFilter(e.target.value)}
-              className="text-xs font-semibold px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
-            >
-              <option value="ALL">Todos los Trabajos</option>
-              {trabajosList.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Action Controls: Add Record & Export */}
-          <div className="flex items-center gap-2">
-            {((selectedYears.length !== 1 || selectedYears[0] !== defaultYear) ||
-              clienteFilter !== 'ALL' ||
-              marcaFilter !== 'ALL' ||
-              estadoFilter !== 'ALL' ||
-              trabajoFilter !== 'ALL' ||
-              tableSearchTerm) && (
               <button
-                onClick={() => {
-                  setSelectedYears([defaultYear]);
-                  setClienteFilter('ALL');
-                  setMarcaFilter('ALL');
-                  setEstadoFilter('ALL');
-                  setTrabajoFilter('ALL');
-                  setTableSearchTerm('');
-                }}
-                className="text-xs font-medium text-slate-500 hover:text-slate-900 px-2 py-1"
+                type="button"
+                onClick={() => setIsExportEnvioOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 rounded-lg transition-colors whitespace-nowrap shadow-xs"
+                title="Exportar lote de envío a Excel (.xlsx)"
               >
-                Restablecer
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="hidden sm:inline font-bold">Exportar Envío</span>
               </button>
-            )}
-
-            <button
-              onClick={onOpenCreateRecord}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-orange-600 hover:bg-orange-500 rounded-lg shadow-sm transition-all whitespace-nowrap"
-              title="Registrar un nuevo neumático en la base"
-            >
-              <PlusCircle className="w-3.5 h-3.5" />
-              <span>+ Nuevo Registro</span>
-            </button>
-
-            <button
-              onClick={() => setIsExportEnvioOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-800 rounded-lg transition-colors whitespace-nowrap shadow-xs"
-              title="Exportar lote de envío a Excel (.xlsx)"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-              <span className="hidden sm:inline font-bold">Exportar Envío</span>
-            </button>
+            </div>
           </div>
+
+          {/* Panel Colapsable de Filtros Secundarios */}
+          {showFiltersPanel && (
+            <div className="mt-2.5 pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Cliente
+                </label>
+                <select
+                  value={clienteFilter}
+                  onChange={(e) => setClienteFilter(e.target.value)}
+                  className="w-full text-xs font-semibold px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                >
+                  <option value="ALL">Todos los Clientes ({clientesList.length})</option>
+                  {clientesList.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Marca
+                </label>
+                <select
+                  value={marcaFilter}
+                  onChange={(e) => setMarcaFilter(e.target.value)}
+                  className="w-full text-xs font-semibold px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                >
+                  <option value="ALL">Todas las Marcas ({marcasList.length})</option>
+                  {marcasList.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Estado
+                </label>
+                <select
+                  value={estadoFilter}
+                  onChange={(e) => setEstadoFilter(e.target.value)}
+                  className="w-full text-xs font-semibold px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                >
+                  <option value="ALL">Todos los Estados</option>
+                  <option value="PLANTA">EN PLANTA (Proceso)</option>
+                  <option value="ENTREGADO">ENTREGADO</option>
+                  <option value="BAJA">BAJA</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                  Tipo de Trabajo
+                </label>
+                <select
+                  value={trabajoFilter}
+                  onChange={(e) => setTrabajoFilter(e.target.value)}
+                  className="w-full text-xs font-semibold px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-slate-900"
+                >
+                  <option value="ALL">Todos los Trabajos</option>
+                  {trabajosList.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* 4 KPIs Superiores con Fórmulas Explicativas */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* 4 KPIs Superiores Compactos con Fórmulas Explicativas */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* KPI 1: Días Promedio Proceso */}
-        <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+        <div className={`${tvMode ? 'p-5' : 'p-3.5'} bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2`}>
+          <div className="min-w-0">
+            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
               Días Promedio Proceso
             </span>
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className={`font-mono font-extrabold text-slate-900 ${tvMode ? 'text-4xl' : 'text-3xl'}`}>
+            <div className="flex items-baseline gap-1.5 mt-0.5">
+              <span className={`font-mono font-extrabold text-slate-900 ${tvMode ? 'text-4xl' : 'text-2xl'}`}>
                 {kpis.diasPromedioProceso}
               </span>
-              <span className="text-xs font-semibold text-slate-500">días</span>
+              <span className="text-[11px] font-semibold text-slate-500">días</span>
             </div>
-            <p className="text-[10px] text-slate-400 font-medium mt-1">Calculado: FECHA_TT vs FIT (Filtro estricto: requiere FIT)</p>
+            <p className="text-[9.5px] text-slate-400 font-medium mt-0.5 truncate" title="Calculado: FECHA_TT vs FIT (Filtro estricto: requiere FIT)">
+              FECHA_TT vs FIT (requiere FIT)
+            </p>
           </div>
-          <div className="w-12 h-12 rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center shrink-0">
-            <Clock className="w-6 h-6" />
+          <div className={`${tvMode ? 'w-12 h-12' : 'w-10 h-10'} rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center shrink-0`}>
+            <Clock className={tvMode ? 'w-6 h-6' : 'w-5 h-5'} />
           </div>
         </div>
 
         {/* KPI 2: Días Promedio Retiro */}
-        <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+        <div className={`${tvMode ? 'p-5' : 'p-3.5'} bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2`}>
+          <div className="min-w-0">
+            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
               Días Promedio Retiro
             </span>
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className={`font-mono font-extrabold text-slate-900 ${tvMode ? 'text-4xl' : 'text-3xl'}`}>
+            <div className="flex items-baseline gap-1.5 mt-0.5">
+              <span className={`font-mono font-extrabold text-slate-900 ${tvMode ? 'text-4xl' : 'text-2xl'}`}>
                 {kpis.diasPromedioRetiro}
               </span>
-              <span className="text-xs font-semibold text-slate-500">días</span>
+              <span className="text-[11px] font-semibold text-slate-500">días</span>
             </div>
-            <p className="text-[10px] text-slate-400 font-medium mt-1">Calculado: FECHA_RETIRO vs FIT (Filtro estricto: requiere ambos)</p>
+            <p className="text-[9.5px] text-slate-400 font-medium mt-0.5 truncate" title="Calculado: FECHA_RETIRO vs FIT (Filtro estricto: requiere ambos)">
+              FECHA_RETIRO vs FIT (requiere ambos)
+            </p>
           </div>
-          <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
-            <Truck className="w-6 h-6" />
+          <div className={`${tvMode ? 'w-12 h-12' : 'w-10 h-10'} rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0`}>
+            <Truck className={tvMode ? 'w-6 h-6' : 'w-5 h-5'} />
           </div>
         </div>
 
         {/* KPI 3: Días Promedio Atraso */}
-        <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+        <div className={`${tvMode ? 'p-5' : 'p-3.5'} bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2`}>
+          <div className="min-w-0">
+            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
               Días Promedio Atraso
             </span>
-            <div className="flex items-baseline gap-2 mt-1">
+            <div className="flex items-baseline gap-1.5 mt-0.5">
               <span
-                className={`font-mono font-extrabold ${tvMode ? 'text-4xl' : 'text-3xl'} ${
+                className={`font-mono font-extrabold ${tvMode ? 'text-4xl' : 'text-2xl'} ${
                   kpis.diasPromedioAtraso > 0 ? 'text-red-600' : 'text-emerald-600'
                 }`}
               >
                 {kpis.diasPromedioAtraso}
               </span>
-              <span className="text-xs font-semibold text-slate-500">días</span>
+              <span className="text-[11px] font-semibold text-slate-500">días</span>
             </div>
-            <p className="text-[10px] text-slate-400 font-medium mt-1">Calculado: Fecha Comprometida vs FTT / Término</p>
+            <p className="text-[9.5px] text-slate-400 font-medium mt-0.5 truncate" title="Calculado: Fecha Comprometida vs FTT / Término">
+              F. Comprometida vs FTT / Término
+            </p>
           </div>
           <div
-            className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 ${
+            className={`${tvMode ? 'w-12 h-12' : 'w-10 h-10'} rounded-xl flex items-center justify-center shrink-0 ${
               kpis.diasPromedioAtraso > 0 ? 'bg-red-50 text-red-600' : 'bg-emerald-50 text-emerald-600'
             }`}
           >
-            <AlertTriangle className="w-6 h-6" />
+            <AlertTriangle className={tvMode ? 'w-6 h-6' : 'w-5 h-5'} />
           </div>
         </div>
 
         {/* KPI 4: En Proceso (con Tooltip Interactivo al pasar el cursor) */}
         <div
-          className="relative p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between cursor-pointer hover:border-amber-400 hover:shadow-md transition-all group"
+          className={`relative ${tvMode ? 'p-5' : 'p-3.5'} bg-white rounded-xl border border-slate-200 shadow-sm flex items-center justify-between gap-2 cursor-pointer hover:border-amber-400 hover:shadow-md transition-all group`}
           onMouseEnter={handleEnProcesoMouseEnter}
           onMouseLeave={handleEnProcesoMouseLeave}
           onClick={() => setShowEnProcesoTooltip((prev) => !prev)}
           title="Pasa el mouse o haz clic para ver la lista de neumáticos en proceso"
         >
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider truncate">
                 En Proceso (Planta)
               </span>
-              <span className="text-[9px] text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded font-bold border border-amber-200 flex items-center gap-0.5 shadow-2xs">
+              <span className="text-[9px] text-amber-700 bg-amber-50 px-1.5 py-0.2 rounded font-bold border border-amber-200 flex items-center gap-0.5 shadow-2xs shrink-0">
                 <Eye className="w-2.5 h-2.5 text-amber-600" /> Hover
               </span>
             </div>
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className={`font-mono font-extrabold text-orange-600 ${tvMode ? 'text-4xl' : 'text-3xl'}`}>
+            <div className="flex items-baseline gap-1.5 mt-0.5">
+              <span className={`font-mono font-extrabold text-orange-600 ${tvMode ? 'text-4xl' : 'text-2xl'}`}>
                 {kpis.enProceso}
               </span>
-              <span className="text-xs font-semibold text-slate-500">
+              <span className="text-[11px] font-semibold text-slate-500">
                 / {kpis.totalOperaciones} total
               </span>
             </div>
-            <p className="text-[10px] text-slate-400 font-medium mt-1">Calculado: Total unidades activas con estado PLANTA</p>
+            <p className="text-[9.5px] text-slate-400 font-medium mt-0.5 truncate" title="Calculado: Total unidades activas con estado PLANTA">
+              Unidades activas en PLANTA
+            </p>
           </div>
-          <div className="w-12 h-12 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform shadow-2xs">
-            <Layers className="w-6 h-6" />
+          <div className={`${tvMode ? 'w-12 h-12' : 'w-10 h-10'} rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform shadow-2xs`}>
+            <Layers className={tvMode ? 'w-6 h-6' : 'w-5 h-5'} />
           </div>
 
           {/* Tooltip Emergente al pasar el mouse */}
@@ -897,7 +1344,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
                         </div>
                         <div className="flex items-center gap-1 text-[10px] text-slate-300 font-mono shrink-0 bg-slate-900/90 px-1.5 py-0.5 rounded border border-slate-700/60">
                           <Calendar className="w-2.5 h-2.5 text-orange-400" />
-                          <span>{formatDateDisplay(r.fechaIngreso) || '—'}</span>
+                          <DateValueBadge value={r.fechaIngreso} />
                         </div>
                       </div>
 
@@ -934,103 +1381,123 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
         </div>
       </div>
 
-      {/* SECCIÓN DE GRÁFICOS OPERATIVOS (REDISEÑO PARA TV DE PLANTA) */}
-      <div className="space-y-5">
-        {/* Gráfico Principal Superior (Ocupa todo el ancho): Evolución Mensual de Trabajos (Ene - Dic) */}
-        <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col w-full">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+      {/* SECCIÓN DE GRÁFICOS OPERATIVOS: Lineal protagonista 3/4 (9/12) + 3 secundarios discretos 1/4 (3/12) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        {/* Gráfico Principal Izquierdo (3/4 = 9/12): Evolución Mensual de Trabajos (Ene - Dic) */}
+        <div className="lg:col-span-9 p-4 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <div>
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
                 <TrendingUp className="w-4 h-4 text-orange-500" />
                 <span>Evolución Mensual de Trabajos (Ene - Dic)</span>
               </h3>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Comparativa año a año de neumáticos y trabajos procesados por mes (Línea naranja {evolucionMensualData.currentYear} vs. años anteriores)
+                Comparativa año a año por mes (Línea naranja {evolucionMensualData.currentYear} vs. años anteriores)
               </p>
             </div>
-            <div className="flex items-center gap-2 text-xs font-semibold">
-              <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-orange-50 text-orange-700 border border-orange-200">
-                <span className="w-3 h-1 bg-orange-500 rounded-full inline-block"></span>
-                <span>Año {evolucionMensualData.currentYear} (Activo)</span>
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+              <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200">
+                <span className="w-2.5 h-1 bg-orange-500 rounded-full inline-block"></span>
+                <span>{evolucionMensualData.currentYear}</span>
               </span>
-              <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-50 text-slate-600 border border-slate-200">
-                <span className="w-3 h-0.5 border-t border-dashed border-slate-400 inline-block"></span>
-                <span>Años Anteriores</span>
+              <span className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-50 text-slate-600 border border-slate-200">
+                <span className="w-2.5 h-0.5 border-t border-dashed border-slate-400 inline-block"></span>
+                <span>Anteriores</span>
               </span>
             </div>
           </div>
-          <div className="relative h-64 sm:h-72 w-full">
+          <div className="relative flex-1 min-h-[290px] lg:min-h-[340px] w-full">
             <canvas ref={chartEvolucionMensualRef} />
           </div>
         </div>
 
-        {/* Gráficos Inferiores (3 Columnas Amplias y Legibles) */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {/* 1. "Tiempos Promedio por Tipo de Trabajo" (Barras horizontales: Reparación, Recauchaje, L4/L5) */}
-          <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
-                <Clock className="w-4 h-4 text-orange-500" />
-                <span>Tiempos Promedio por Tipo de Trabajo</span>
+        {/* Gráficos Secundarios Discretos a la Derecha (1/4 = 3/12) */}
+        <div className="lg:col-span-3 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-1 gap-2.5">
+          {/* 1. Tiempos Promedio por Tipo de Trabajo */}
+          <div className="p-2.5 bg-white rounded-xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1 mb-1">
+              <h3 className="text-[10.5px] font-bold uppercase tracking-wide text-slate-700 flex items-center gap-1 truncate">
+                <Clock className="w-3 h-3 text-orange-500 shrink-0" />
+                <span className="truncate">Tiempos Promedio</span>
               </h3>
-              <span className="text-[11px] text-slate-400 font-mono">Días Proceso</span>
+              <span className="text-[9.5px] text-slate-400 font-mono shrink-0">Días</span>
             </div>
-            <div className="relative h-60 w-full">
+            <div className="relative h-[74px] w-full">
               <canvas ref={chartTiemposTrabajoRef} />
             </div>
           </div>
 
-          {/* 2. "Estado de Trabajos Activos" (Visualizador claro de distribución entre En Planta, Entregados y Bajas) */}
-          <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
-                <Layers className="w-4 h-4 text-orange-500" />
-                <span>Estado de Trabajos Activos</span>
+          {/* 2. Estado de Trabajos Activos */}
+          <div className="p-2.5 bg-white rounded-xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1 mb-1">
+              <h3 className="text-[10.5px] font-bold uppercase tracking-wide text-slate-700 flex items-center gap-1 truncate">
+                <Layers className="w-3 h-3 text-orange-500 shrink-0" />
+                <span className="truncate">Estados</span>
               </h3>
-              <span className="text-[11px] text-slate-400 font-mono">{filteredRecords.length} unid.</span>
+              <span className="text-[9.5px] text-slate-400 font-mono shrink-0">{filteredRecords.length} uds</span>
             </div>
-            <div className="relative h-60 w-full">
+            <div className="relative h-[74px] w-full">
               <canvas ref={chartEstadoActivoRef} />
             </div>
           </div>
 
-          {/* 3. "Unidades en Planta por Cliente / Faena" (Barras horizontales ordenadas por volumen) */}
-          <div className="p-5 bg-white rounded-xl border border-slate-200 shadow-sm flex flex-col">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 flex items-center gap-2">
-                <Truck className="w-4 h-4 text-slate-900" />
-                <span>Unidades en Planta por Cliente / Faena</span>
+          {/* 3. Unidades en Planta por Cliente / Faena */}
+          <div className="p-2.5 bg-white rounded-xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+            <div className="flex items-center justify-between gap-1 mb-1">
+              <h3 className="text-[10.5px] font-bold uppercase tracking-wide text-slate-700 flex items-center gap-1 truncate">
+                <Truck className="w-3 h-3 text-slate-600 shrink-0" />
+                <span className="truncate">En Planta</span>
               </h3>
-              <span className="text-[11px] font-bold text-orange-600 bg-orange-50 px-2 py-0.5 rounded border border-orange-200">
-                {unidadesPlantaPorClienteData.totalEnPlanta} en taller
+              <span className="text-[9.5px] font-bold text-orange-600 bg-orange-50 px-1.5 py-0.2 rounded border border-orange-200 shrink-0">
+                {unidadesPlantaPorClienteData.totalEnPlanta} taller
               </span>
             </div>
-            <div className="relative h-60 w-full">
+            <div className="relative h-[74px] w-full">
               <canvas ref={chartUnidadesPlantaClienteRef} />
             </div>
           </div>
         </div>
       </div>
 
-      {/* Tabla Operativa Detallada CON BUSCADOR INCORPORADO */}
+      {/* Tabla Operativa de Monitoreo (Formato Excel por Cliente + Ordenamiento Discreto + Scroll Mejorado) */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
         {/* Header Bar de la Tabla con Buscador Dedicado */}
         <div className="p-4 bg-slate-900 text-white flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-bold text-white">Tabla Operativa de Monitoreo</h3>
               <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-orange-600/30 text-orange-400 border border-orange-500/30 flex items-center gap-1">
                 <span>{sortedMonitoringRecords.length} neumáticos</span>
                 <span className="text-slate-400">·</span>
-                <span className="text-amber-300 font-semibold">Más recientes primero</span>
+                <span className="text-amber-300 font-semibold">
+                  {sortField === 'fechaIngreso' && sortDirection === 'desc'
+                    ? 'Más recientes primero'
+                    : `${SORT_FIELD_LABELS[sortField]} ${sortDirection === 'desc' ? '↓' : '↑'}`}
+                </span>
               </span>
+              {(sortField !== 'fechaIngreso' || sortDirection !== 'desc') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSortField('fechaIngreso');
+                    setSortDirection('desc');
+                    setCurrentPage(1);
+                  }}
+                  className="text-[10px] text-slate-300 hover:text-white underline underline-offset-2"
+                  title="Volver al orden por defecto (Fecha de Ingreso más recientes primero)"
+                >
+                  Restablecer orden
+                </button>
+              )}
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Haz clic en cualquier fila para ver el detalle, modificar datos o abrir documentos adjuntos
+              {manualEditEnabled
+                ? 'Vista tipo planilla por cliente · Haz clic en cualquier encabezado para ordenar o arrastra horizontalmente para recorrer columnas'
+                : 'Vista tipo planilla por cliente · Haz clic en cualquier encabezado para ordenar o en los enlaces azules para abrir documentos'}
             </p>
           </div>
 
-          {/* Buscador Dedicado de la Tabla Operativa (Oculto en Modo TV para máxima limpieza visual) */}
+          {/* Buscador Dedicado y Paginación */}
           <div className="flex items-center gap-2 w-full sm:w-auto">
             {!tvMode && (
               <div className="relative flex-1 sm:w-72">
@@ -1039,7 +1506,7 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
                   type="text"
                   value={tableSearchTerm}
                   onChange={(e) => setTableSearchTerm(e.target.value)}
-                  placeholder="Buscar por Serie, Cliente, Remito, Interno..."
+                  placeholder="Buscar por Serie, Remito, OC, Factura..."
                   className="w-full text-xs pl-9 pr-8 py-2 bg-slate-800 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500"
                 />
                 {tableSearchTerm && (
@@ -1053,22 +1520,21 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
               </div>
             )}
 
-            {/* Pagination controls */}
             <div className="flex items-center gap-1 shrink-0">
               <button
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                disabled={currentPage === 1}
+                disabled={safeCurrentPage === 1}
                 className="p-1.5 rounded bg-slate-800 text-slate-300 hover:text-white disabled:opacity-30 transition-colors"
                 title="Página anterior"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono text-slate-300 px-1">
-                {currentPage}/{totalPages}
+              <span className="text-xs font-mono text-slate-300 px-1.5">
+                {safeCurrentPage}/{totalPages}
               </span>
               <button
                 onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                disabled={currentPage === totalPages}
+                disabled={safeCurrentPage === totalPages}
                 className="p-1.5 rounded bg-slate-800 text-slate-300 hover:text-white disabled:opacity-30 transition-colors"
                 title="Página siguiente"
               >
@@ -1078,175 +1544,449 @@ export const OperationsView: React.FC<OperationsViewProps> = ({
           </div>
         </div>
 
-        {/* Data Grid */}
-        <div className="overflow-x-auto">
+        {/* Barra de Pestañas por Cliente + Controles Discretos de Desplazamiento Horizontal */}
+        <div className="bg-slate-100 border-b border-slate-300 px-3 pt-2 flex items-end justify-between gap-2">
+          <div className="flex items-end gap-1 overflow-x-auto min-w-0">
+            <button
+              type="button"
+              onClick={() => handleSelectTableClientTab('ALL')}
+              className={`px-3.5 py-2 text-xs rounded-t-lg border-x border-t transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                activeTableClient === 'ALL'
+                  ? 'bg-white text-slate-900 font-extrabold border-slate-300 border-t-2 border-t-orange-500 -mb-px relative z-10'
+                  : 'bg-slate-200/70 text-slate-600 hover:bg-slate-200 hover:text-slate-900 border-transparent font-semibold'
+              }`}
+            >
+              <span>Todos</span>
+              <span
+                className={`font-mono text-[10px] px-1.5 py-0.2 rounded ${
+                  activeTableClient === 'ALL'
+                    ? 'bg-orange-100 text-orange-800'
+                    : 'bg-slate-300/70 text-slate-700'
+                }`}
+              >
+                {filteredRecords.length}
+              </span>
+            </button>
+
+            {tableClientTabs.map(({ cliente, count }) => {
+              const isActive = activeTableClient === cliente;
+              return (
+                <button
+                  key={cliente}
+                  type="button"
+                  onClick={() => handleSelectTableClientTab(cliente)}
+                  className={`px-3.5 py-2 text-xs rounded-t-lg border-x border-t transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                    isActive
+                      ? 'bg-white text-slate-900 font-extrabold border-slate-300 border-t-2 border-t-orange-500 -mb-px relative z-10'
+                      : 'bg-slate-200/70 text-slate-600 hover:bg-slate-200 hover:text-slate-900 border-transparent font-semibold'
+                  }`}
+                >
+                  <span>{cliente}</span>
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.2 rounded ${
+                      isActive
+                        ? 'bg-orange-100 text-orange-800'
+                        : 'bg-slate-300/70 text-slate-700'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {(canScrollLeft || canScrollRight) && (
+            <div className="flex items-center gap-1 pb-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => scrollTableHorizontally(-360)}
+                disabled={!canScrollLeft}
+                className="p-1.5 rounded-md border border-orange-300 bg-orange-50 text-orange-700 hover:bg-orange-100 hover:text-orange-900 disabled:opacity-35 disabled:border-slate-300 disabled:bg-white disabled:text-slate-400 transition-colors shadow-2xs"
+                title="Desplazar tabla a la izquierda"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollTableHorizontally(360)}
+                disabled={!canScrollRight}
+                className="p-1.5 rounded-md border border-orange-300 bg-orange-50 text-orange-700 hover:bg-orange-100 hover:text-orange-900 disabled:opacity-35 disabled:border-slate-300 disabled:bg-white disabled:text-slate-400 transition-colors shadow-2xs"
+                title="Desplazar tabla a la derecha"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Barra de Scroll Horizontal Superior Sincronizada (más ancha y visible en color naranja) */}
+        {(canScrollLeft || canScrollRight) && (
+          <div
+            ref={topScrollRef}
+            onScroll={handleTopScrollbarScroll}
+            className="bailac-hscroll overflow-x-auto bg-slate-100 border-b border-slate-300 py-0.5"
+            title="Desliza la barra naranja horizontalmente para navegar las columnas"
+          >
+            <div style={{ width: `${tableScrollWidth}px`, height: '2px' }} />
+          </div>
+        )}
+
+        {/* Grilla tipo Excel con drag-to-pan y ordenamiento discreto en encabezados */}
+        <div
+          ref={tableScrollRef}
+          onScroll={handleTableScroll}
+          onMouseDown={handleTableMouseDown}
+          onMouseMove={handleTableMouseMove}
+          onMouseUp={handleTableMouseUpOrLeave}
+          onMouseLeave={handleTableMouseUpOrLeave}
+          className={`bailac-hscroll overflow-auto max-h-[68vh] ${
+            canScrollLeft || canScrollRight ? 'cursor-grab active:cursor-grabbing' : ''
+          }`}
+        >
           <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="bg-slate-100 border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[11px]">
-                <th className="py-3 px-3.5 whitespace-nowrap">Cliente</th>
-                <th className="py-3 px-3 whitespace-nowrap">Envío</th>
-                <th className="py-3 px-3 whitespace-nowrap">Serie</th>
-                <th className="py-3 px-3 whitespace-nowrap">Marca</th>
-                <th className="py-3 px-3 whitespace-nowrap">Medida</th>
-                <th className="py-3 px-3 whitespace-nowrap">Trabajo Realizado</th>
-                <th className="py-3 px-3 whitespace-nowrap">Estado</th>
-                <th className="py-3 px-3 text-right whitespace-nowrap">Días Proc.</th>
-                <th className="py-3 px-3 text-right whitespace-nowrap">Días Ret.</th>
-                <th className="py-3 px-3 text-right whitespace-nowrap">Días Atr.</th>
-                <th className="py-3 px-3 text-center whitespace-nowrap">FIT</th>
-                <th className="py-3 px-3 text-center whitespace-nowrap bg-orange-50 text-orange-950 font-bold border-x border-orange-200" title="Ordenado: Más recientes primero">
-                  <div className="flex items-center justify-center gap-1">
-                    <span>F. Ingreso</span>
-                    <span className="text-[10px] text-orange-600 font-extrabold">↓</span>
-                  </div>
-                </th>
-                <th className="py-3 px-3 text-center whitespace-nowrap">F. TT</th>
-                <th className="py-3 px-3 text-center whitespace-nowrap">Docs</th>
-                <th className="py-3 px-3 text-center whitespace-nowrap">Acción</th>
+            <thead className="sticky top-0 z-20 shadow-2xs">
+              <tr className="bg-slate-100 border-b border-slate-300 text-slate-700 font-bold uppercase tracking-wider text-[10.5px]">
+                {showEnvioColumn && (
+                  <th
+                    onClick={() => handleSortColumn('envio')}
+                    className={`py-2.5 px-3 whitespace-nowrap border-r border-slate-200 cursor-pointer select-none group/th transition-colors ${
+                      sortField === 'envio'
+                        ? 'bg-orange-50 text-orange-950 font-extrabold border-orange-200'
+                        : 'bg-emerald-50/70 text-emerald-900 hover:bg-emerald-100/70'
+                    }`}
+                    title="Ordenar por Envío"
+                  >
+                    <div className="flex items-center gap-1">
+                      <span>Envío</span>
+                      <span className={`text-[10px] ${sortField === 'envio' ? 'text-orange-600 font-extrabold' : 'opacity-0 group-hover/th:opacity-45'}`}>
+                        {sortField === 'envio' ? (sortDirection === 'desc' ? '↓' : '↑') : '↕'}
+                      </span>
+                    </div>
+                  </th>
+                )}
+                {showClienteColumn && (
+                  <th
+                    onClick={() => handleSortColumn('cliente')}
+                    className={`py-2.5 px-3 whitespace-nowrap border-r border-slate-200 cursor-pointer select-none group/th transition-colors ${
+                      sortField === 'cliente'
+                        ? 'bg-orange-50 text-orange-950 font-extrabold'
+                        : 'hover:bg-slate-200/70'
+                    }`}
+                    title="Ordenar por Cliente"
+                  >
+                    <div className="flex items-center gap-1">
+                      <span>Cliente</span>
+                      <span className={`text-[10px] ${sortField === 'cliente' ? 'text-orange-600 font-extrabold' : 'opacity-0 group-hover/th:opacity-45'}`}>
+                        {sortField === 'cliente' ? (sortDirection === 'desc' ? '↓' : '↑') : '↕'}
+                      </span>
+                    </div>
+                  </th>
+                )}
+                {(
+                  [
+                    { field: 'fechaIngreso', label: 'Fecha Ingreso', align: 'center' },
+                    { field: 'remitoIngreso', label: 'Remito Ingreso', align: 'left' },
+                    { field: 'marca', label: 'Marca', align: 'left' },
+                    { field: 'medida', label: 'Medida', align: 'left' },
+                    { field: 'serie', label: 'Serie', align: 'left' },
+                    { field: 'trabajoRealizar', label: 'Trabajo a Realizar', align: 'left' },
+                    { field: 'nCotizacion', label: 'N° Cotización', align: 'left' },
+                    { field: 'fit', label: 'FIT', align: 'center' },
+                    { field: 'fechaComprometida', label: 'F. Comprometida', align: 'center' },
+                    { field: 'fechaTT', label: 'Fecha TT', align: 'center' },
+                    { field: 'controlEntrega', label: 'Control Entrega', align: 'center' },
+                    { field: 'solped', label: 'SOLPED', align: 'left' },
+                    { field: 'remitoSalida', label: 'Remito Entrega', align: 'left' },
+                    { field: 'fechaRetiro', label: 'Fecha Retiro', align: 'center' },
+                    { field: 'precio', label: 'Precio', align: 'right' },
+                    { field: 'oc', label: 'O. C.', align: 'left' },
+                    { field: 'factura', label: 'Factura', align: 'left' },
+                    { field: 'fechaFactura', label: 'Fecha Factura', align: 'center' },
+                    { field: 'hess', label: 'HES', align: 'left' },
+                    { field: 'estado', label: 'Estado', align: 'center' },
+                  ] as const
+                ).map((col) => {
+                  const isSorted = sortField === col.field;
+                  const justifyClass =
+                    col.align === 'center'
+                      ? 'justify-center'
+                      : col.align === 'right'
+                      ? 'justify-end'
+                      : 'justify-start';
+                  return (
+                    <th
+                      key={col.field}
+                      onClick={() => handleSortColumn(col.field)}
+                      className={`py-2.5 px-3 whitespace-nowrap border-r border-slate-200 cursor-pointer select-none group/th transition-colors ${
+                        col.align === 'center'
+                          ? 'text-center'
+                          : col.align === 'right'
+                          ? 'text-right'
+                          : 'text-left'
+                      } ${
+                        isSorted
+                          ? 'bg-orange-50 text-orange-950 font-extrabold border-r-orange-200'
+                          : 'hover:bg-slate-200/70'
+                      }`}
+                      title={`Ordenar por ${col.label}`}
+                    >
+                      <div className={`flex items-center gap-1 ${justifyClass}`}>
+                        <span>{col.label}</span>
+                        <span
+                          className={`text-[10px] ${
+                            isSorted
+                              ? 'text-orange-600 font-extrabold'
+                              : 'opacity-0 group-hover/th:opacity-45'
+                          }`}
+                        >
+                          {isSorted ? (sortDirection === 'desc' ? '↓' : '↑') : '↕'}
+                        </span>
+                      </div>
+                    </th>
+                  );
+                })}
+                <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Detalle</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-slate-200/80">
               {paginatedRecords.length === 0 ? (
                 <tr>
-                  <td colSpan={15} className="py-12 text-center text-slate-400">
+                  <td
+                    colSpan={21 + (showEnvioColumn ? 1 : 0) + (showClienteColumn ? 1 : 0)}
+                    className="py-12 text-center text-slate-400"
+                  >
                     No se encontraron neumáticos con los criterios de búsqueda actuales.
                   </td>
                 </tr>
               ) : (
-                paginatedRecords.map((r) => (
-                  <tr
-                    key={r.id}
-                    onClick={() => onSelectRecord(r)}
-                    className="hover:bg-orange-50/40 cursor-pointer transition-colors group"
-                  >
-                    <td className="py-2.5 px-3.5 font-semibold text-slate-900 whitespace-nowrap">
-                      {r.cliente}
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                        {r.envio || '—'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono font-bold text-slate-900 whitespace-nowrap group-hover:text-orange-600 transition-colors">
-                      {r.serie || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 text-slate-700 font-semibold whitespace-nowrap">
-                      {r.marca}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
-                      {r.medida || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 text-slate-800 whitespace-nowrap font-medium">
-                      {r.trabajoRealizar}
-                    </td>
-                    <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
-                          r.estado === 'ENTREGADO'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : r.estado === 'PLANTA'
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-red-100 text-red-800'
-                        }`}
+                paginatedRecords.map((r, idx) => {
+                  const ctrlNorm = (r.controlEntrega || '').trim().toUpperCase();
+                  const ctrlClass =
+                    ctrlNorm === 'CUMPLIDO'
+                      ? 'bg-sky-900 text-white'
+                      : ctrlNorm.includes('NO CUMPLIDO')
+                      ? 'bg-red-100 text-red-800 border border-red-200'
+                      : 'text-slate-400';
+
+                  return (
+                    <tr
+                      key={r.id}
+                      onClick={() => {
+                        if (suppressNextRowClickRef.current) return;
+                        onSelectRecord(r);
+                      }}
+                      className={`${
+                        idx % 2 === 0 ? 'bg-white' : 'bg-slate-50/50'
+                      } hover:bg-orange-50/50 cursor-pointer transition-colors group`}
+                    >
+                      {showEnvioColumn && (
+                        <td className="py-2 px-3 font-mono whitespace-nowrap border-r border-slate-200/70 bg-emerald-50/25">
+                          {r.envio ? (
+                            <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-900 border border-emerald-200">
+                              {r.envio}
+                            </span>
+                          ) : (
+                            <span className="text-slate-300">—</span>
+                          )}
+                        </td>
+                      )}
+                      {showClienteColumn && (
+                        <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap border-r border-slate-200/70">
+                          {r.cliente}
+                        </td>
+                      )}
+                      <td className="py-2 px-3 font-mono text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70 bg-orange-50/20">
+                        <DateValueBadge value={r.fechaIngreso} />
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-800 whitespace-nowrap border-r border-slate-200/70">
+                        {r.remitoIngreso || '—'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-700 font-semibold whitespace-nowrap border-r border-slate-200/70">
+                        {r.marca || '—'}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        {r.medida || '—'}
+                      </td>
+                      <td className="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap border-r border-slate-200/70 group-hover:text-orange-600 transition-colors">
+                        {r.serie || '—'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-800 whitespace-nowrap font-medium border-r border-slate-200/70">
+                        {r.trabajoRealizar || '—'}
+                      </td>
+                      <td
+                        className="py-2 px-3 font-mono whitespace-nowrap border-r border-slate-200/70"
+                        onClick={r.linkCotizacion ? (e) => e.stopPropagation() : undefined}
                       >
-                        {r.estado}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-right text-slate-900 font-bold whitespace-nowrap">
-                      {r.diasProceso !== null ? `${r.diasProceso} d` : '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-right text-slate-700 whitespace-nowrap">
-                      {r.diasRetiro !== null ? `${r.diasRetiro} d` : '—'}
-                    </td>
-                    <td
-                      className={`py-2.5 px-3 font-mono text-right font-bold whitespace-nowrap ${
-                        r.diasAtraso && r.diasAtraso > 0 ? 'text-red-600' : 'text-slate-600'
-                      }`}
-                    >
-                      {r.diasAtraso !== null ? `${r.diasAtraso} d` : '0 d'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-center text-slate-700 whitespace-nowrap font-semibold">
-                      {formatDateDisplay(r.fit) || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-center text-slate-500 whitespace-nowrap">
-                      {formatDateDisplay(r.fechaIngreso) || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-center text-slate-800 font-semibold whitespace-nowrap">
-                      {formatDateDisplay(r.fechaTT) || '—'}
-                    </td>
-                    {/* Document Links Column */}
-                    <td
-                      className="py-2.5 px-3 text-center whitespace-nowrap"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="flex items-center justify-center gap-1">
-                        {r.linkFactura ? (
-                          <a
-                            href={r.linkFactura}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-orange-100 text-orange-800 hover:bg-orange-200 transition-colors shadow-2xs"
-                            title="Abrir Factura Digital"
-                          >
-                            FAC
-                          </a>
-                        ) : null}
-                        {r.linkOc ? (
-                          <a
-                            href={r.linkOc}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-100 text-blue-800 hover:bg-blue-200 transition-colors shadow-2xs"
-                            title="Abrir Orden de Compra (OC)"
-                          >
-                            OC
-                          </a>
-                        ) : null}
                         {r.linkCotizacion ? (
                           <a
                             href={r.linkCotizacion}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors shadow-2xs"
-                            title="Abrir Cotización"
+                            className="text-sky-700 hover:text-sky-900 font-semibold underline"
+                            title="Abrir Cotización Digital"
                           >
-                            COT
+                            {r.nCotizacion || 'Ver COT'}
                           </a>
-                        ) : null}
+                        ) : (
+                          <span className="text-slate-700">{r.nCotizacion || '—'}</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        <DateValueBadge value={r.fit} />
+                      </td>
+                      <td className="py-2 px-3 font-mono text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        <DateValueBadge value={r.fechaComprometida} />
+                      </td>
+                      <td className="py-2 px-3 font-mono text-center text-slate-800 font-semibold whitespace-nowrap border-r border-slate-200/70">
+                        <DateValueBadge value={r.fechaTT} />
+                      </td>
+                      <td className="py-2 px-3 text-center whitespace-nowrap border-r border-slate-200/70">
+                        {ctrlNorm ? (
+                          <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold tracking-wide ${ctrlClass}`}>
+                            {ctrlNorm}
+                          </span>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        {r.solped || '—'}
+                      </td>
+                      <td
+                        className="py-2 px-3 font-mono whitespace-nowrap border-r border-slate-200/70"
+                        onClick={r.linkRemito ? (e) => e.stopPropagation() : undefined}
+                      >
                         {r.linkRemito ? (
                           <a
                             href={r.linkRemito}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-100 text-purple-800 hover:bg-purple-200 transition-colors shadow-2xs"
-                            title="Abrir Remito"
+                            className="text-sky-700 hover:text-sky-900 font-semibold underline"
+                            title="Abrir Remito de Entrega"
                           >
-                            REM
+                            {r.remitoSalida || 'Ver REM'}
                           </a>
-                        ) : null}
-                        {!r.linkFactura && !r.linkOc && !r.linkCotizacion && !r.linkRemito && (
-                          <span className="text-slate-300 text-[11px]">—</span>
+                        ) : (
+                          <span className="text-slate-700">{r.remitoSalida || '—'}</span>
                         )}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectRecord(r);
-                        }}
-                        className="p-1 rounded hover:bg-orange-100 text-slate-500 hover:text-orange-600 transition-colors"
-                        title="Ver y Modificar Registro"
+                      </td>
+                      <td className="py-2 px-3 font-mono text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        <DateValueBadge value={r.fechaRetiro} />
+                      </td>
+                      <td className="py-2 px-3 font-mono text-right text-slate-900 font-semibold whitespace-nowrap border-r border-slate-200/70">
+                        {r.precio > 0 ? formatCurrency(r.precio) : r.precioFormatted || '—'}
+                      </td>
+                      <td
+                        className="py-2 px-3 font-mono whitespace-nowrap border-r border-slate-200/70"
+                        onClick={r.linkOc ? (e) => e.stopPropagation() : undefined}
                       >
-                        <Eye className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                        {r.linkOc ? (
+                          <a
+                            href={r.linkOc}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-sky-700 hover:text-sky-900 font-semibold underline"
+                            title="Abrir Orden de Compra (OC)"
+                          >
+                            {r.oc || 'Ver OC'}
+                          </a>
+                        ) : (
+                          <span className="text-slate-700">{r.oc || '—'}</span>
+                        )}
+                      </td>
+                      <td
+                        className="py-2 px-3 font-mono whitespace-nowrap border-r border-slate-200/70"
+                        onClick={r.linkFactura ? (e) => e.stopPropagation() : undefined}
+                      >
+                        {r.linkFactura ? (
+                          <a
+                            href={r.linkFactura}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-sky-700 hover:text-sky-900 font-semibold underline"
+                            title="Abrir Factura Digital"
+                          >
+                            {r.factura || 'Ver FAC'}
+                          </a>
+                        ) : (
+                          <span className="text-slate-700">{r.factura || '—'}</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-center text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        <DateValueBadge value={r.fechaFactura} />
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap border-r border-slate-200/70">
+                        {r.hess || '—'}
+                      </td>
+                      <td className="py-2 px-3 text-center whitespace-nowrap border-r border-slate-200/70">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
+                            r.estado === 'ENTREGADO'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : r.estado === 'PLANTA'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-red-100 text-red-800'
+                          }`}
+                        >
+                          {r.estado}
+                        </span>
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectRecord(r);
+                          }}
+                          className="p-1 rounded hover:bg-orange-100 text-slate-500 hover:text-orange-600 transition-colors"
+                          title={manualEditEnabled ? 'Ver y Modificar Registro' : 'Ver Detalle del Registro'}
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
+
+        {/* Footer de paginación */}
+        {sortedMonitoringRecords.length > 0 && (
+          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <span>
+              Mostrando{' '}
+              <strong className="font-mono text-slate-900">
+                {(safeCurrentPage - 1) * pageSize + 1}–
+                {Math.min(safeCurrentPage * pageSize, sortedMonitoringRecords.length)}
+              </strong>{' '}
+              de <strong className="font-mono text-slate-900">{sortedMonitoringRecords.length}</strong> registros
+              {activeTableClient !== 'ALL' ? ` · ${activeTableClient}` : ''}
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                disabled={safeCurrentPage === 1}
+                className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 text-xs font-semibold"
+              >
+                Anterior
+              </button>
+              <span className="px-2 font-mono font-bold text-slate-800">
+                {safeCurrentPage}/{totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                disabled={safeCurrentPage === totalPages}
+                className="px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 text-xs font-semibold"
+              >
+                Siguiente
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Modal de Exportación por Lote de Envío a Excel (.xlsx) */}

@@ -26,6 +26,28 @@
   background: #94a3b8;
 }
 
+/* Barra horizontal destacada para Tabla Operativa de Monitoreo */
+.bailac-hscroll {
+  scrollbar-color: #f97316 #e2e8f0;
+  scrollbar-width: auto;
+}
+.bailac-hscroll::-webkit-scrollbar {
+  width: 10px;
+  height: 14px;
+}
+.bailac-hscroll::-webkit-scrollbar-track {
+  background: #e2e8f0;
+  border-radius: 9999px;
+}
+.bailac-hscroll::-webkit-scrollbar-thumb {
+  background: #f97316;
+  border-radius: 9999px;
+  border: 2px solid #e2e8f0;
+}
+.bailac-hscroll::-webkit-scrollbar-thumb:hover {
+  background: #ea580c;
+}
+
 /* TV Mode Animations and high visibility */
 .tv-active {
   font-size: 1.1rem;
